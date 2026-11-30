@@ -1,6 +1,9 @@
 (() => {
   'use strict';
 
+  const ALL_DEVICES_KEY = '__ALL__';
+  let graphRequestSeq = 0;
+
   const state = {
     overview: null,
     devices: [],
@@ -137,7 +140,17 @@
 
   function openDeviceGraphs(mac) {
     state.selectedMac = mac;
+    state.graphDetail = null;
     populateGraphDevicePicker();
+    renderGraphMeta();
+    switchTab('graphs');
+  }
+
+  function openGlobalBandwidthGraph() {
+    state.selectedMac = ALL_DEVICES_KEY;
+    state.graphDetail = null;
+    populateGraphDevicePicker();
+    renderGraphMeta();
     switchTab('graphs');
   }
 
@@ -527,45 +540,93 @@
   }
 
   // ---------------- Presence & Bandwidth Charts ----------------
+  function formatRangeLabel(hours) {
+    if (Number(hours) === 168) return '7j';
+    return `${hours}h`;
+  }
+
   function populateGraphDevicePicker() {
     const sel = $('graph-device-select');
-    if (!state.devices.length) {
-      state.selectedMac = null;
-      sel.innerHTML = '<option value="">Aucun équipement</option>';
-      return;
-    }
-    if (!state.selectedMac || !state.devices.some((d) => d.mac === state.selectedMac)) {
+    if (
+      state.selectedMac !== ALL_DEVICES_KEY &&
+      (!state.selectedMac || !state.devices.some((d) => d.mac === state.selectedMac))
+    ) {
       const activeFirst = state.devices.find((d) => d.active) || state.devices[0];
-      state.selectedMac = activeFirst.mac;
+      state.selectedMac = activeFirst ? activeFirst.mac : ALL_DEVICES_KEY;
     }
-    sel.innerHTML = state.devices
-      .map((d) => `<option value="${esc(d.mac)}" ${d.mac === state.selectedMac ? 'selected' : ''}>${d.active ? '🟢' : '⚪'} ${esc(d.name)} (${esc(d.ipAddress || d.mac)})</option>`)
-      .join('');
+    const options = [
+      `<option value="${ALL_DEVICES_KEY}" ${state.selectedMac === ALL_DEVICES_KEY ? 'selected' : ''}>🌐 Tous les équipements (bande passante globale)</option>`,
+      ...state.devices.map(
+        (d) => `<option value="${esc(d.mac)}" ${d.mac === state.selectedMac ? 'selected' : ''}>${d.active ? '🟢' : '⚪'} ${esc(d.name)} (${esc(d.ipAddress || d.mac)})</option>`
+      ),
+    ];
+    sel.innerHTML = options.join('');
   }
 
   async function loadSelectedDeviceGraphs() {
     populateGraphDevicePicker();
     if (!state.selectedMac) return;
+    const reqId = ++graphRequestSeq;
+    const isGlobal = state.selectedMac === ALL_DEVICES_KEY;
     try {
-      const detail = await api(`/api/devices/${encodeURIComponent(state.selectedMac)}?hours=${state.graphHours}`);
+      const endpoint = isGlobal
+        ? `/api/bandwidth?hours=${state.graphHours}`
+        : `/api/devices/${encodeURIComponent(state.selectedMac)}?hours=${state.graphHours}`;
+      const detail = await api(endpoint);
+      if (reqId !== graphRequestSeq) return;
       state.graphDetail = detail;
       renderGraphMeta();
       renderCharts();
     } catch (e) {
+      if (reqId !== graphRequestSeq) return;
       toast(`Impossible de charger les graphes : ${e.message}`, true);
     }
   }
 
   function renderGraphMeta() {
     const detail = state.graphDetail;
+    const isGlobal = state.selectedMac === ALL_DEVICES_KEY || detail?.scope === 'all';
+    const presenceSection = $('presence-chart-section');
+    const bwCanvasBox = $('bandwidth-canvas-box');
+    const trustBtn = $('graph-toggle-trust');
+    const bwTitle = $('bw-chart-title');
+    const bwSubtitle = $('bw-chart-subtitle');
+
+    if (isGlobal) {
+      if (presenceSection) presenceSection.classList.add('hidden');
+      if (bwCanvasBox) bwCanvasBox.classList.add('canvas-box-lg');
+      if (trustBtn) trustBtn.classList.add('hidden');
+      if (bwTitle) bwTitle.textContent = 'Graphe de bande passante — Tous les équipements';
+      if (bwSubtitle) {
+        bwSubtitle.textContent = 'Bande passante totale consommée par l\'ensemble des équipements : descendant (cyan) et montant (orange)';
+      }
+      if (!detail || detail.scope !== 'all') return;
+      const rangeLbl = formatRangeLabel(detail.hours || state.graphHours);
+      $('graph-device-meta').innerHTML = `
+        <span><strong>Périmètre :</strong> Ensemble des équipements</span>
+        <span><strong>Actifs (avec IP) :</strong> ${detail.activeDevices ?? 0} / ${detail.totalDevices ?? 0}</span>
+        <span><strong>Équipements mesurés (${esc(rangeLbl)}) :</strong> ${detail.contributingDevices ?? 0}</span>
+        <span><strong>Débit actuel ↓ :</strong> <code class="mono">${esc(formatRate(detail.currentRxBytesPerSec))} (${esc(formatBytesRate(detail.currentRxBytesPerSec))})</code></span>
+        <span><strong>Débit actuel ↑ :</strong> <code class="mono">${esc(formatRate(detail.currentTxBytesPerSec))} (${esc(formatBytesRate(detail.currentTxBytesPerSec))})</code></span>
+      `;
+      return;
+    }
+
+    if (presenceSection) presenceSection.classList.remove('hidden');
+    if (bwCanvasBox) bwCanvasBox.classList.remove('canvas-box-lg');
+    if (trustBtn) trustBtn.classList.remove('hidden');
+    if (bwTitle) bwTitle.textContent = 'Graphe de bande passante';
+    if (bwSubtitle) {
+      bwSubtitle.textContent = 'Débit descendant (cyan) et montant (orange) par équipement';
+    }
+
     if (!detail || !detail.device) return;
     const d = detail.device;
     const isKnown = d.trust === 'known';
 
-    const btn = $('graph-toggle-trust');
-    btn.className = `btn btn-sm ${isKnown ? 'btn-known' : 'btn-unknown'}`;
-    btn.textContent = isKnown ? '✓ Connu (cliquer pour Inconnu)' : '⚠ Inconnu (marquer Connu)';
-    btn.onclick = () => toggleTrust(d.mac, isKnown ? 'unknown' : 'known');
+    trustBtn.className = `btn btn-sm ${isKnown ? 'btn-known' : 'btn-unknown'}`;
+    trustBtn.textContent = isKnown ? '✓ Connu (cliquer pour Inconnu)' : '⚠ Inconnu (marquer Connu)';
+    trustBtn.onclick = () => toggleTrust(d.mac, isKnown ? 'unknown' : 'known');
 
     $('graph-device-meta').innerHTML = `
       <span><strong>MAC :</strong> <code class="mono">${esc(d.mac)}</code></span>
@@ -574,12 +635,15 @@
       <span><strong>Première vue :</strong> ${esc(formatDateTime(d.firstSeenMs))}</span>
       <span><strong>Dernière activité :</strong> ${esc(formatDateTime(d.lastSeenMs))}</span>
     `;
-    $('presence-uptime-badge').textContent = `Disponibilité (${detail.hours}h) : ${(detail.uptimePercent || 0).toFixed(1)} %`;
+    $('presence-uptime-badge').textContent = `Disponibilité (${formatRangeLabel(detail.hours)}) : ${(detail.uptimePercent || 0).toFixed(1)} %`;
   }
 
   function renderCharts() {
     if (!state.graphDetail) return;
-    drawPresenceChart(state.graphDetail.presence || []);
+    const isGlobal = state.selectedMac === ALL_DEVICES_KEY || state.graphDetail.scope === 'all';
+    if (!isGlobal) {
+      drawPresenceChart(state.graphDetail.presence || []);
+    }
     drawBandwidthChart(state.graphDetail.bandwidth || []);
   }
 
@@ -713,6 +777,15 @@
     }
 
     function drawSeries(key, strokeColor, fillColor) {
+      if (points.length === 1) {
+        const x = padL + plotW / 2;
+        const y = yOf(points[0][key] || 0);
+        ctx.beginPath();
+        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.fillStyle = strokeColor;
+        ctx.fill();
+        return;
+      }
       ctx.beginPath();
       points.forEach((pt, idx) => {
         const x = xOf(pt.timestampMs);
@@ -747,8 +820,8 @@
         const d = Math.abs(pt.timestampMs - targetTs);
         if (d < best) { best = d; nearest = pt; }
       }
-      tooltip.innerHTML = `<strong>${formatDateTime(nearest.timestampMs)}</strong><br/>↓ ${formatRate(nearest.rxBytesPerSec)} · ↑ ${formatRate(nearest.txBytesPerSec)}`;
-      tooltip.style.left = Math.min(r.width - 190, Math.max(padL, mx + 12)) + 'px';
+      tooltip.innerHTML = `<strong>${formatDateTime(nearest.timestampMs)}</strong><br/>↓ ${formatRate(nearest.rxBytesPerSec)} (${formatBytesRate(nearest.rxBytesPerSec)})<br/>↑ ${formatRate(nearest.txBytesPerSec)} (${formatBytesRate(nearest.txBytesPerSec)})`;
+      tooltip.style.left = Math.min(r.width - 220, Math.max(padL, mx + 12)) + 'px';
       tooltip.style.top = '12px';
       tooltip.classList.remove('hidden');
     };
@@ -955,7 +1028,9 @@
     });
 
     es.addEventListener('reload', () => {
-      state.selectedMac = null;
+      if (state.selectedMac !== ALL_DEVICES_KEY) {
+        state.selectedMac = null;
+      }
       state.graphDetail = null;
       loadAll();
     });
@@ -1080,6 +1155,9 @@
       populateGraphDevicePicker();
       renderEventsTable();
       updateAutoRefreshBadge();
+      if (document.getElementById('tab-graphs').classList.contains('active')) {
+        loadSelectedDeviceGraphs();
+      }
     } catch (e) {
       toast(`Erreur de chargement : ${e.message}`, true);
     }
@@ -1093,6 +1171,17 @@
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
+
+    const bwKpiCard = $('kpi-card-bandwidth');
+    if (bwKpiCard) {
+      bwKpiCard.addEventListener('click', openGlobalBandwidthGraph);
+      bwKpiCard.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openGlobalBandwidthGraph();
+        }
+      });
+    }
 
     $('device-filters').querySelectorAll('.chip').forEach((chip) => {
       chip.addEventListener('click', () => {
@@ -1115,6 +1204,8 @@
 
     $('graph-device-select').addEventListener('change', (e) => {
       state.selectedMac = e.target.value;
+      state.graphDetail = null;
+      renderGraphMeta();
       loadSelectedDeviceGraphs();
     });
 

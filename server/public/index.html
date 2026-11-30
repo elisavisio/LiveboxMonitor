@@ -20,7 +20,7 @@
       <div>
         <div class="brand-title">
           Livebox Monitor <span class="muted">Server</span>
-          <span id="app-version" class="version-badge mono">v1.1.4</span>
+          <span id="app-version" class="version-badge mono">v1.1.5</span>
         </div>
         <div id="header-subtitle" class="brand-sub">Connexion en cours...</div>
       </div>
@@ -67,8 +67,11 @@
           <div id="kpi-unknown" class="kpi-value text-amber">—</div>
           <div id="kpi-unknown-sub" class="kpi-sub">À vérifier / taguer</div>
         </div>
-        <div class="kpi-card">
-          <div class="kpi-label">Débit instantané</div>
+        <div id="kpi-card-bandwidth" class="kpi-card kpi-card-clickable" role="button" tabindex="0" title="Afficher le graphe de la bande passante consommée par l'ensemble des équipements (1h, 6h, 24h, 7j)">
+          <div class="kpi-label kpi-label-row">
+            <span>Débit instantané</span>
+            <span class="kpi-action-hint">📈 Graphe</span>
+          </div>
           <div id="kpi-bandwidth" class="kpi-value mono">—</div>
           <div id="kpi-bw-sub" class="kpi-sub">↓ Download · ↑ Upload</div>
         </div>
@@ -175,7 +178,7 @@
 
         <div id="graph-device-meta" class="device-meta-bar"></div>
 
-        <div class="chart-section">
+        <div id="presence-chart-section" class="chart-section">
           <div class="chart-header">
             <div>
               <h3>Graphe de présence</h3>
@@ -192,12 +195,12 @@
         <div class="chart-section">
           <div class="chart-header">
             <div>
-              <h3>Graphe de bande passante</h3>
-              <p class="muted-sm">Débit descendant (cyan) et montant (orange) par équipement</p>
+              <h3 id="bw-chart-title">Graphe de bande passante</h3>
+              <p id="bw-chart-subtitle" class="muted-sm">Débit descendant (cyan) et montant (orange) par équipement</p>
             </div>
             <div id="bw-summary-stats" class="bw-stats mono"></div>
           </div>
-          <div class="canvas-box">
+          <div id="bandwidth-canvas-box" class="canvas-box">
             <canvas id="bandwidth-canvas"></canvas>
             <div id="bandwidth-tooltip" class="canvas-tooltip hidden"></div>
           </div>

@@ -7,7 +7,7 @@ Application serveur **strictement en lecture seule** pour superviser votre Liveb
 - **Accès strictement en lecture seule (`ReadOnlyLiveboxClient`)** : liste blanche d'appels API en lecture uniquement (`get`, `getWANStatus`, `getStationStats`, `buildTopology`, écoute d'événements). Aucune écriture ni redémarrage possible.
 - **Écoute événementielle temps réel** : abonnement continu au canal d'événements Livebox (`Devices.Device`, `HomeLan`) + diffusion temps réel vers l'IHM Web via **Server-Sent Events** (`/api/stream`).
 - **Gestion des équipements Connus / Inconnus** : chaque appareil détecté peut être tagué `Connu` ou `Inconnu` avec une note personnalisée, stockée dans SQLite (`/data/livebox_monitor.db`).
-- **Graphes de présence et de bande passante** : historique par équipement (1h, 6h, 24h, 7j) de disponibilité (En ligne / Hors ligne) et des débits Descendant / Montant.
+- **Graphes de présence et de bande passante** : historique par équipement et vue globale de l'ensemble des équipements (1h, 6h, 24h, 7j) de disponibilité (En ligne / Hors ligne) et des débits Descendant / Montant.
 - **Carte des équipements & Arbre de connexion** : visualisation SVG interactive et arborescence hiérarchique `Livebox → Répéteurs → Liens Ethernet / Wi-Fi → Équipements`.
 - **Alertes Email (SMTP)** : envoi automatique d'un email lorsqu'un nouvel équipement inconnu apparaît sur le réseau.
 - **Stockage léger, pérenne et sécurisé** :

@@ -99,6 +99,8 @@ class MonitorDatabase {
       );
       CREATE INDEX IF NOT EXISTS idx_bw_mac_ts
         ON bandwidth_samples(mac, ts_ms);
+      CREATE INDEX IF NOT EXISTS idx_bw_ts
+        ON bandwidth_samples(ts_ms);
 
       CREATE TABLE IF NOT EXISTS events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,6 +116,17 @@ class MonitorDatabase {
   }
 
   void close() => _db.dispose();
+
+  void runInTransaction(void Function() action) {
+    _db.execute('BEGIN');
+    try {
+      action();
+      _db.execute('COMMIT');
+    } catch (_) {
+      _db.execute('ROLLBACK');
+      rethrow;
+    }
+  }
 
   ServerDevice _rowToDevice(Row r) => ServerDevice(
         mac: r['mac'] as String,
@@ -414,6 +427,88 @@ class MonitorDatabase {
       out.add(all[idx]);
     }
     return out;
+  }
+
+  static int _defaultBucketMsForSpan(int spanMs) {
+    if (spanMs <= 3600 * 1000) return 60 * 1000; // 1h -> 1 min buckets
+    if (spanMs <= 6 * 3600 * 1000) return 3 * 60 * 1000; // 6h -> 3 min buckets
+    if (spanMs <= 24 * 3600 * 1000) return 10 * 60 * 1000; // 24h -> 10 min buckets
+    return 60 * 60 * 1000; // 7d -> 1 hour buckets
+  }
+
+  /// Aggregates bandwidth consumed across all devices over `[sinceMs, untilMs]`.
+  ///
+  /// Within each time bucket, samples are averaged per MAC first (so frequent
+  /// 5s Wi-Fi polls are not over-counted compared to 60s Ethernet statistics),
+  /// then summed across all devices active in that bucket.
+  List<BandwidthPoint> getTotalBandwidthHistory({
+    required int sinceMs,
+    int? untilMs,
+    int? bucketMs,
+    int maxPoints = 240,
+  }) {
+    final endMs = untilMs ?? DateTime.now().millisecondsSinceEpoch;
+    final spanMs = (endMs - sinceMs).clamp(1, 1 << 62);
+    final resolvedBucketMs =
+        (bucketMs ?? _defaultBucketMsForSpan(spanMs)).clamp(1000, 86400 * 1000);
+
+    final rows = _db.select(
+      '''
+      SELECT
+        bucket_ts,
+        SUM(avg_rx) AS total_rx_bps,
+        SUM(avg_tx) AS total_tx_bps,
+        SUM(max_rx_bytes) AS total_rx_bytes,
+        SUM(max_tx_bytes) AS total_tx_bytes
+      FROM (
+        SELECT
+          CAST((ts_ms / ?) * ? AS INTEGER) AS bucket_ts,
+          mac,
+          AVG(rx_bps) AS avg_rx,
+          AVG(tx_bps) AS avg_tx,
+          MAX(rx_bytes) AS max_rx_bytes,
+          MAX(tx_bytes) AS max_tx_bytes
+        FROM bandwidth_samples
+        WHERE ts_ms >= ? AND ts_ms <= ?
+        GROUP BY bucket_ts, mac
+      )
+      GROUP BY bucket_ts
+      ORDER BY bucket_ts ASC
+      ''',
+      [resolvedBucketMs, resolvedBucketMs, sinceMs, endMs],
+    );
+
+    final all = rows
+        .map((r) => BandwidthPoint(
+              timestampMs: r['bucket_ts'] as int,
+              rxBytesPerSec: (r['total_rx_bps'] as num).toDouble(),
+              txBytesPerSec: (r['total_tx_bps'] as num).toDouble(),
+              rxBytes: (r['total_rx_bytes'] as num).toInt(),
+              txBytes: (r['total_tx_bytes'] as num).toInt(),
+            ))
+        .toList();
+
+    if (all.length <= maxPoints) return all;
+    final step = all.length / maxPoints;
+    final out = <BandwidthPoint>[];
+    for (int i = 0; i < maxPoints; i++) {
+      final idx = (i * step).floor().clamp(0, all.length - 1);
+      out.add(all[idx]);
+    }
+    return out;
+  }
+
+  /// Counts distinct devices that reported bandwidth samples in `[sinceMs, untilMs]`.
+  int countBandwidthDevices({
+    required int sinceMs,
+    int? untilMs,
+  }) {
+    final endMs = untilMs ?? DateTime.now().millisecondsSinceEpoch;
+    final rows = _db.select(
+      'SELECT COUNT(DISTINCT mac) AS cnt FROM bandwidth_samples WHERE ts_ms >= ? AND ts_ms <= ?',
+      [sinceMs, endMs],
+    );
+    return rows.isEmpty ? 0 : (rows.first['cnt'] as int);
   }
 
   MonitorEvent insertEvent({

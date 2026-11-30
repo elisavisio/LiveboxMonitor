@@ -26,7 +26,7 @@ class _ByteCounter {
 /// - Maintains Livebox -> Repeaters -> Eth/Wi-Fi -> Devices topology tree.
 /// - Dispatches SMTP alerts whenever a new unknown device joins the network.
 class LiveboxMonitorService {
-  static const String appVersion = '1.1.4';
+  static const String appVersion = '1.1.5';
 
   static final RegExp _macPattern =
       RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
@@ -1266,26 +1266,28 @@ class LiveboxMonitorService {
     ];
 
     if (existing.isEmpty) {
-      for (final d in demoSeed) {
-        db.upsertDevice(d, nowMs: nowMs);
-        _seedDemoHistoryForDevice(d, nowMs);
-      }
-      db.insertEvent(
-        deviceMac: '48:E1:E9:77:88:07',
-        deviceName: 'ESP32-Capteur-Jardin',
-        reason: 'new_device',
-        summary: 'Nouvel équipement détecté (192.168.1.77) — marqué Inconnu',
-        rawJson: jsonEncode({'demo': true, 'mac': '48:E1:E9:77:88:07'}),
-        tsMs: nowMs - 3600000 * 5,
-      );
-      db.insertEvent(
-        deviceMac: 'D4:5D:64:AA:11:01',
-        deviceName: 'MacBook-Pro-Studio',
-        reason: 'changed',
-        summary: 'Connecté en Wi-Fi 6 GHz (-46 dBm)',
-        rawJson: jsonEncode({'demo': true, 'mac': 'D4:5D:64:AA:11:01'}),
-        tsMs: nowMs - 3600000 * 2,
-      );
+      db.runInTransaction(() {
+        for (final d in demoSeed) {
+          db.upsertDevice(d, nowMs: nowMs);
+          _seedDemoHistoryForDevice(d, nowMs);
+        }
+        db.insertEvent(
+          deviceMac: '48:E1:E9:77:88:07',
+          deviceName: 'ESP32-Capteur-Jardin',
+          reason: 'new_device',
+          summary: 'Nouvel équipement détecté (192.168.1.77) — marqué Inconnu',
+          rawJson: jsonEncode({'demo': true, 'mac': '48:E1:E9:77:88:07'}),
+          tsMs: nowMs - 3600000 * 5,
+        );
+        db.insertEvent(
+          deviceMac: 'D4:5D:64:AA:11:01',
+          deviceName: 'MacBook-Pro-Studio',
+          reason: 'changed',
+          summary: 'Connecté en Wi-Fi 6 GHz (-46 dBm)',
+          rawJson: jsonEncode({'demo': true, 'mac': 'D4:5D:64:AA:11:01'}),
+          tsMs: nowMs - 3600000 * 2,
+        );
+      });
     }
 
     _cachedTopology = _buildFallbackTopologyFromDb();
@@ -1310,19 +1312,33 @@ class LiveboxMonitorService {
       db.recordPresence(d.mac, true, nowMs - 8 * 3600 * 1000);
     }
 
-    // 48 bandwidth samples over last 24h (every 30 min)
+    // 7d bandwidth history with adaptive resolution (2h for 7d..24h, 30m for 24h..1h, 2m for last 1h)
     int cumRx = 10000000;
     int cumTx = 2500000;
     final baseRx = d.rxBytesPerSec > 0 ? d.rxBytesPerSec : 50000.0;
     final baseTx = d.txBytesPerSec > 0 ? d.txBytesPerSec : 15000.0;
 
-    for (int i = 48; i >= 1; i--) {
-      final ts = nowMs - i * 1800 * 1000;
+    final schedule = <({int agoSec, int stepSec})>[];
+    for (int h = 168; h > 24; h -= 2) {
+      schedule.add((agoSec: h * 3600, stepSec: 7200));
+    }
+    for (int m = 24 * 60; m > 60; m -= 30) {
+      schedule.add((agoSec: m * 60, stepSec: 1800));
+    }
+    for (int m = 60; m >= 2; m -= 2) {
+      schedule.add((agoSec: m * 60, stepSec: 120));
+    }
+
+    for (int i = 0; i < schedule.length; i++) {
+      final entry = schedule[i];
+      final ts = nowMs - entry.agoSec * 1000;
       final wave = 0.55 + 0.45 * sin(i * 0.45) + _rng.nextDouble() * 0.45;
-      final rx = d.active ? baseRx * wave : (i > 4 && i < 22 ? baseRx * wave : 0.0);
-      final tx = d.active ? baseTx * wave : (i > 4 && i < 22 ? baseTx * wave : 0.0);
-      cumRx += (rx * 1800).round();
-      cumTx += (tx * 1800).round();
+      final isOnline =
+          d.active || (entry.agoSec > 2 * 3600 && entry.agoSec < 11 * 3600);
+      final rx = isOnline ? baseRx * wave : 0.0;
+      final tx = isOnline ? baseTx * wave : 0.0;
+      cumRx += (rx * entry.stepSec).round();
+      cumTx += (tx * entry.stepSec).round();
       db.updateDeviceBandwidth(
         mac: d.mac,
         rxBytes: cumRx,
@@ -1485,6 +1501,35 @@ class LiveboxMonitorService {
       'uptimePercent': presence.uptimePercent,
       'presence': presence.spans.map((s) => s.toJson()).toList(),
       'bandwidth': bandwidth.map((b) => b.toJson()).toList(),
+    };
+  }
+
+  /// Returns aggregated bandwidth time-series across all devices over [hours]
+  /// (`1`, `6`, `24`, or `168` for 7 days), plus live global totals.
+  Map<String, dynamic> getTotalBandwidth({int hours = 24}) {
+    final clampedHours = hours.clamp(1, 168);
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final sinceMs = nowMs - clampedHours * 3600 * 1000;
+    final points =
+        db.getTotalBandwidthHistory(sinceMs: sinceMs, untilMs: nowMs);
+    final contributingDevices =
+        db.countBandwidthDevices(sinceMs: sinceMs, untilMs: nowMs);
+    final devices = db.listDevices();
+    final activeWithIp = devices.where((d) => d.isActiveWithIp).toList();
+    final currentRxBps =
+        activeWithIp.fold<double>(0, (sum, d) => sum + d.rxBytesPerSec);
+    final currentTxBps =
+        activeWithIp.fold<double>(0, (sum, d) => sum + d.txBytesPerSec);
+
+    return {
+      'scope': 'all',
+      'hours': clampedHours,
+      'activeDevices': activeWithIp.length,
+      'totalDevices': devices.length,
+      'contributingDevices': contributingDevices,
+      'currentRxBytesPerSec': currentRxBps,
+      'currentTxBytesPerSec': currentTxBps,
+      'bandwidth': points.map((p) => p.toJson()).toList(),
     };
   }
 

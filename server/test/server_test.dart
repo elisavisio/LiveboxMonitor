@@ -187,6 +187,82 @@ void main() {
       expect(bw.length, equals(1));
       expect(bw.first.rxBytesPerSec, equals(500000));
     });
+
+    test('aggregates total bandwidth across all devices without over-counting fast polls', () {
+      // Align t0 to a 1-minute boundary
+      const bucket = 60000;
+      const t0 = 1700000040000; // divisible by 60000
+
+      // Device A (Wi-Fi): 3 samples in bucket 0 -> avg Rx = 2000, avg Tx = 400
+      db.updateDeviceBandwidth(
+        mac: 'AA:AA:AA:00:00:01',
+        rxBytes: 10000,
+        txBytes: 2000,
+        rxBytesPerSec: 1000,
+        txBytesPerSec: 200,
+        tsMs: t0 + 5000,
+      );
+      db.updateDeviceBandwidth(
+        mac: 'AA:AA:AA:00:00:01',
+        rxBytes: 20000,
+        txBytes: 4000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 400,
+        tsMs: t0 + 10000,
+      );
+      db.updateDeviceBandwidth(
+        mac: 'AA:AA:AA:00:00:01',
+        rxBytes: 30000,
+        txBytes: 6000,
+        rxBytesPerSec: 3000,
+        txBytesPerSec: 600,
+        tsMs: t0 + 15000,
+      );
+
+      // Device B (Ethernet): 1 sample in bucket 0 -> Rx = 5000, Tx = 1000
+      db.updateDeviceBandwidth(
+        mac: 'BB:BB:BB:00:00:02',
+        rxBytes: 50000,
+        txBytes: 10000,
+        rxBytesPerSec: 5000,
+        txBytesPerSec: 1000,
+        tsMs: t0 + 30000,
+      );
+
+      // Bucket 1: only Device B active -> Rx = 4000, Tx = 800
+      db.updateDeviceBandwidth(
+        mac: 'BB:BB:BB:00:00:02',
+        rxBytes: 90000,
+        txBytes: 18000,
+        rxBytesPerSec: 4000,
+        txBytesPerSec: 800,
+        tsMs: t0 + bucket + 20000,
+      );
+
+      final points = db.getTotalBandwidthHistory(
+        sinceMs: t0,
+        untilMs: t0 + 2 * bucket,
+        bucketMs: bucket,
+      );
+      expect(points.length, equals(2));
+      expect(points[0].timestampMs, equals(t0));
+      // Bucket 0 = avg(A)=2000 + B=5000 = 7000 (NOT 1000+2000+3000+5000=11000)
+      expect(points[0].rxBytesPerSec, closeTo(7000, 0.01));
+      expect(points[0].txBytesPerSec, closeTo(1400, 0.01));
+
+      expect(points[1].timestampMs, equals(t0 + bucket));
+      expect(points[1].rxBytesPerSec, closeTo(4000, 0.01));
+      expect(points[1].txBytesPerSec, closeTo(800, 0.01));
+
+      expect(
+        db.countBandwidthDevices(sinceMs: t0, untilMs: t0 + 2 * bucket),
+        equals(2),
+      );
+      expect(
+        db.countBandwidthDevices(sinceMs: t0 + bucket, untilMs: t0 + 2 * bucket),
+        equals(1),
+      );
+    });
   });
 
   group('LiveboxTopologyParser', () {
@@ -328,6 +404,37 @@ void main() {
       final updated = service.tagDevice(newDev.mac, DeviceTrust.known, note: 'OK');
       expect(updated?.trust, equals(DeviceTrust.known));
       expect(updated?.note, equals('OK'));
+    });
+
+    test('returns global aggregated bandwidth history for 1h, 6h, 24h, and 7d (168h)',
+        () async {
+      final overviewStats = service.getOverview()['stats'] as Map<String, dynamic>;
+      for (final hours in const [1, 6, 24, 168]) {
+        final payload = service.getTotalBandwidth(hours: hours);
+        expect(payload['scope'], equals('all'));
+        expect(payload['hours'], equals(hours));
+        expect(payload['activeDevices'], equals(overviewStats['activeWithIp']));
+        expect(payload['contributingDevices'] as int, greaterThanOrEqualTo(8));
+        expect(
+          (payload['currentRxBytesPerSec'] as num).toDouble(),
+          closeTo((overviewStats['totalRxBytesPerSec'] as num).toDouble(), 0.01),
+        );
+        expect(
+          (payload['currentTxBytesPerSec'] as num).toDouble(),
+          closeTo((overviewStats['totalTxBytesPerSec'] as num).toDouble(), 0.01),
+        );
+        final points = payload['bandwidth'] as List;
+        expect(points, isNotEmpty, reason: 'Expected points for ${hours}h window');
+        for (int i = 1; i < points.length; i++) {
+          expect(
+            (points[i] as Map)['timestampMs'] as int,
+            greaterThan((points[i - 1] as Map)['timestampMs'] as int),
+          );
+        }
+      }
+      // Verify hours clamping (0 -> 1, 999 -> 168)
+      expect(service.getTotalBandwidth(hours: 0)['hours'], equals(1));
+      expect(service.getTotalBandwidth(hours: 999)['hours'], equals(168));
     });
 
     test('switching from Demo Mode to real Livebox clears all demo data and preserves real devices',
