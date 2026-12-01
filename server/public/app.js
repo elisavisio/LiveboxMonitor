@@ -20,6 +20,11 @@
     graphHours: 24,
     graphDetail: null,
     sse: null,
+    mapFilter: 'all',
+    mapExpanded: false,
+    mapView: { scale: 1, tx: 0, ty: 0 },
+    mapBaseViewBox: { x: -460, y: -320, w: 920, h: 640 },
+    mapDragMoved: false,
   };
 
   // ---------------- Utilities ----------------
@@ -130,6 +135,13 @@
   }
 
   function switchTab(name) {
+    if (name !== 'topology' && state.mapExpanded) {
+      state.mapExpanded = false;
+      const mapCard = $('map-card');
+      if (mapCard) mapCard.classList.remove('is-expanded');
+      const expandLabel = $('map-expand-label');
+      if (expandLabel) expandLabel.textContent = 'Agrandir';
+    }
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.tab === name));
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
     if (name === 'graphs') {
@@ -222,6 +234,516 @@
     return filterNode(root);
   }
 
+  const MAP_FILTER_LABELS = {
+    all: '',
+    active: 'Actifs',
+    offline: 'Déconnectés',
+    eth: 'Ethernet',
+    wifi6: 'Wi-Fi 6 GHz',
+    wifi5: 'Wi-Fi 5 GHz',
+    wifi24: 'Wi-Fi 2.4 GHz',
+    guest: 'Invité',
+    known: 'Connus',
+    unknown: 'Inconnus',
+  };
+
+  function matchesMapFilter(node, filterKey) {
+    if (!filterKey || filterKey === 'all') return true;
+    switch (filterKey) {
+      case 'active': return Boolean(node.active);
+      case 'offline': return !node.active;
+      case 'eth': return node.linkType === 'eth';
+      case 'wifi6': return node.linkType === 'wifi6';
+      case 'wifi5': return node.linkType === 'wifi5';
+      case 'wifi24': return node.linkType === 'wifi24';
+      case 'guest': return node.linkType === 'guest';
+      case 'known': return node.trust === 'known';
+      case 'unknown': return node.trust === 'unknown';
+      default: return true;
+    }
+  }
+
+  function filterTopologyForMap(root, filterKey) {
+    const withIp = filterTopologyWithIp(root);
+    if (!withIp || !filterKey || filterKey === 'all') return withIp;
+    function walk(node) {
+      const kids = (node.children || []).map(walk).filter(Boolean);
+      if (node.role === 'livebox') {
+        return { ...node, children: kids };
+      }
+      if (node.role === 'repeater') {
+        if (kids.length > 0 || matchesMapFilter(node, filterKey)) {
+          return { ...node, children: kids };
+        }
+        return null;
+      }
+      return matchesMapFilter(node, filterKey) ? { ...node, children: kids } : null;
+    }
+    return walk(withIp);
+  }
+
+  function getSignalQuality(node) {
+    if (!node.active) {
+      return { label: 'Déconnecté', dots: 0, color: '#94a3b8' };
+    }
+    if (node.linkType === 'eth') {
+      const spd = node.linkSpeedMbps
+        ? (node.linkSpeedMbps >= 1000
+          ? `${(node.linkSpeedMbps / 1000).toFixed(node.linkSpeedMbps % 1000 === 0 ? 0 : 1)} Gb/s`
+          : `${node.linkSpeedMbps} Mb/s`)
+        : 'Ethernet';
+      return { label: spd, dots: 4, color: linkColor('eth') };
+    }
+    if (node.rssi != null) {
+      const r = Number(node.rssi);
+      if (r >= -55) return { label: 'Excellente', dots: 4, color: '#22c55e' };
+      if (r >= -67) return { label: 'Bonne', dots: 3, color: '#22c55e' };
+      if (r >= -75) return { label: 'Moyenne', dots: 2, color: '#f59e0b' };
+      return { label: 'Faible', dots: 1, color: '#ef4444' };
+    }
+    return { label: 'Connecté', dots: 4, color: linkColor(node.linkType) };
+  }
+
+  function classifyDeviceIcon(node) {
+    if (node.role === 'livebox') return 'livebox';
+    if (node.role === 'repeater') return 'repeater';
+    const text = `${node.deviceType || ''} ${node.name || ''} ${node.vendor || ''}`.toLowerCase();
+    if (/(watch|garmin|fitbit)/.test(text)) return 'watch';
+    if (/(automobile|voiture|tesla|peugeot|renault|bmw|audi|mercedes|volkswagen|\bcar\b)/.test(text)) return 'car';
+    if (/(cam|ring|interphone|arlo|reolink|eufy|tapo|doorbell|blink)/.test(text)) return 'camera';
+    if (/(ipad|tablet|\btab\b|surface\s*go)/.test(text)) return 'tablet';
+    if (/(iphone|pixel|galaxy|\bsmartphone\b|\bmobile\b|\bphone\b|oneplus|redmi)/.test(text)) return 'phone';
+    if (/(macbook|chromebook|laptop|thinkpad|dell|acer|asus|lenovo|imac|mac\s*mini|mac\s*studio|minipc|\bpc\b|computer|desktop|workstation|ubuntu|windows)/.test(text)) return 'laptop';
+    if (/(roborock|dreame|roomba|vacuum|mower|aspirateur|tondeuse|ecovacs)/.test(text)) return 'robot';
+    if (/(lavevaisselle|lave-vaisselle|lave-linge|dishwasher|washer|dryer|fridge|refrigerat|oven|probreeze|purif|humidif)/.test(text)) return 'appliance';
+    if (/(ruban|\bled\b|hue|lampe|light|bulb|wled|lifx|nanoleaf|wiz)/.test(text)) return 'light';
+    if (/(plug|prise|chevet|shelly|meross|kasa|socket|switch\s*smart)/.test(text)) return 'plug';
+    if (/(sonos|homepod|echo|alexa|bose|oasis|speaker|enceinte|nest\s*audio|marshall)/.test(text)) return 'speaker';
+    if (/(apple\s*tv|appletv|chromecast|firetv|decodeur|décodeur|shield|roku|projector|bravia|oled|qled|\btv\b|television)/.test(text)) return 'tv';
+    if (/(nas|synology|qnap|openvault|truenas|server|proxmox|raspberry|homelab|unraid|docker)/.test(text)) return 'nas';
+    if (/(ps5|ps4|playstation|xbox|nintendo|\bswitch\b|steam\s*deck|console)/.test(text)) return 'gamepad';
+    if (/(printer|imprimante|epson|canon|brother|\bhp\b|xerox|brw[0-9a-f]{6})/.test(text)) return 'printer';
+    if (/(belkin|unifi|ubiquiti|access\s*point|extender|\bap\b|bridge)/.test(text)) return 'wifi_ap';
+    if (/(netatmo|velux|somfy|aqara|esp32|esp8266|iot|capteur|sensor|thermostat|tado|zigbee|home\s*assistant|xiaomi|smart|domot)/.test(text)) return 'smarthome';
+    return 'unknown';
+  }
+
+  function renderDeviceIconSvg(node, strokeColor, isLight) {
+    const kind = classifyDeviceIcon(node);
+    const s = strokeColor;
+    switch (kind) {
+      case 'livebox': {
+        const bodyFill = isLight ? '#4b5563' : '#334155';
+        const bodyShade = isLight ? '#374151' : '#1e293b';
+        return `
+          <rect x="-15" y="-15" width="30" height="30" rx="5.5" fill="${bodyFill}" stroke="${bodyShade}" stroke-width="1.2"/>
+          <line x1="-15" y1="0" x2="15" y2="0" stroke="${bodyShade}" stroke-width="1.4"/>
+          <rect x="-4" y="-3" width="8" height="6" rx="1.2" fill="${bodyShade}"/>
+          <circle cx="0" cy="0" r="1.4" fill="#ff7900"/>
+        `;
+      }
+      case 'repeater': {
+        const boxFill = node.active ? (isLight ? '#111827' : '#e2e8f0') : s;
+        const innerStroke = node.active ? (isLight ? '#ffffff' : '#0f172a') : (isLight ? '#ffffff' : '#172030');
+        const genMatch = (node.name || '').match(/wi-?fi\s*([67])/i);
+        const gen = genMatch ? genMatch[1] : '';
+        return `
+          <rect x="-11" y="-10" width="22" height="19" rx="3.5" fill="${boxFill}"/>
+          <path d="M -5.5 2.5 A 7 7 0 0 1 5.5 2.5" fill="none" stroke="${innerStroke}" stroke-width="1.6" stroke-linecap="round"/>
+          <path d="M -3 5 A 4 4 0 0 1 3 5" fill="none" stroke="${innerStroke}" stroke-width="1.5" stroke-linecap="round"/>
+          <circle cx="0" cy="6.8" r="1.1" fill="${innerStroke}"/>
+          ${gen ? `<text x="0" y="-2.5" text-anchor="middle" fill="${innerStroke}" font-size="8.5" font-weight="800">${gen}</text>` : `<path d="M -8 -0.5 A 10.5 10.5 0 0 1 8 -0.5" fill="none" stroke="${innerStroke}" stroke-width="1.6" stroke-linecap="round"/>`}
+        `;
+      }
+      case 'phone':
+        return `
+          <rect x="-5.5" y="-9.5" width="11" height="19" rx="2.2" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <line x1="-2" y1="-6.8" x2="2" y2="-6.8" stroke="${s}" stroke-width="1.2" stroke-linecap="round"/>
+          <circle cx="0" cy="6.8" r="1" fill="${s}"/>
+        `;
+      case 'tablet':
+        return `
+          <rect x="-7.5" y="-9.5" width="15" height="19" rx="2.2" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <circle cx="0" cy="6.8" r="1" fill="${s}"/>
+        `;
+      case 'watch':
+        return `
+          <rect x="-3.5" y="-10.5" width="7" height="3.5" rx="1" fill="none" stroke="${s}" stroke-width="1.4"/>
+          <rect x="-3.5" y="7" width="7" height="3.5" rx="1" fill="none" stroke="${s}" stroke-width="1.4"/>
+          <rect x="-6" y="-6.8" width="12" height="13.6" rx="3" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <path d="M 0 -3 V 0.5 L 2.5 2" fill="none" stroke="${s}" stroke-width="1.4" stroke-linecap="round"/>
+        `;
+      case 'laptop':
+        return `
+          <rect x="-8.5" y="-7.5" width="17" height="11.5" rx="1.8" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <path d="M -11 6.8 H 11" stroke="${s}" stroke-width="1.9" stroke-linecap="round"/>
+        `;
+      case 'tv':
+        return `
+          <rect x="-10" y="-7.5" width="20" height="13" rx="2" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <line x1="-4.5" y1="8.5" x2="4.5" y2="8.5" stroke="${s}" stroke-width="1.7" stroke-linecap="round"/>
+          <line x1="0" y1="5.5" x2="0" y2="8.5" stroke="${s}" stroke-width="1.5"/>
+        `;
+      case 'nas':
+        return `
+          <rect x="-8.5" y="-8.5" width="17" height="7" rx="1.6" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <rect x="-8.5" y="1.5" width="17" height="7" rx="1.6" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <circle cx="5" cy="-5" r="1.2" fill="${s}"/>
+          <circle cx="5" cy="5" r="1.2" fill="${s}"/>
+          <line x1="-5.5" y1="-5" x2="0.5" y2="-5" stroke="${s}" stroke-width="1.4" stroke-linecap="round"/>
+          <line x1="-5.5" y1="5" x2="0.5" y2="5" stroke="${s}" stroke-width="1.4" stroke-linecap="round"/>
+        `;
+      case 'camera':
+        return `
+          <circle cx="0" cy="-1.5" r="6.8" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <circle cx="0" cy="-1.5" r="2.7" fill="${s}"/>
+          <path d="M -5 8.5 H 5 M 0 5.5 V 8.5" stroke="${s}" stroke-width="1.6" stroke-linecap="round"/>
+        `;
+      case 'light':
+        return `
+          <path d="M -4.2 3.5 A 6.2 6.2 0 1 1 4.2 3.5 C 3.4 4.5 3.2 5.4 3 6.5 H -3 C -3.2 5.4 -3.4 4.5 -4.2 3.5 Z" fill="none" stroke="${s}" stroke-width="1.6" stroke-linejoin="round"/>
+          <line x1="-2.5" y1="9.2" x2="2.5" y2="9.2" stroke="${s}" stroke-width="1.6" stroke-linecap="round"/>
+        `;
+      case 'plug':
+        return `
+          <circle cx="0" cy="0" r="8.5" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <circle cx="-3.2" cy="0" r="1.5" fill="${s}"/>
+          <circle cx="3.2" cy="0" r="1.5" fill="${s}"/>
+          <circle cx="0" cy="-4.2" r="1" fill="${s}"/>
+        `;
+      case 'speaker':
+        return `
+          <rect x="-6.5" y="-9.5" width="13" height="19" rx="3" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <circle cx="0" cy="-4.5" r="1.6" fill="${s}"/>
+          <circle cx="0" cy="3" r="3.6" fill="none" stroke="${s}" stroke-width="1.5"/>
+        `;
+      case 'robot':
+        return `
+          <circle cx="0" cy="0" r="8.5" fill="none" stroke="${s}" stroke-width="1.7"/>
+          <circle cx="0" cy="-2" r="2.6" fill="${s}"/>
+          <path d="M -5.5 3.5 A 6.2 6.2 0 0 0 5.5 3.5" fill="none" stroke="${s}" stroke-width="1.4" stroke-linecap="round"/>
+        `;
+      case 'appliance':
+        return `
+          <rect x="-8" y="-9" width="16" height="18" rx="2.2" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <line x1="-8" y1="-4" x2="8" y2="-4" stroke="${s}" stroke-width="1.3"/>
+          <circle cx="0" cy="2.5" r="3.8" fill="none" stroke="${s}" stroke-width="1.5"/>
+          <circle cx="4.5" cy="-6.5" r="1" fill="${s}"/>
+        `;
+      case 'car':
+        return `
+          <path d="M -9 2 L -7 -4.5 Q -6.3 -6.5 -4.2 -6.5 H 4.2 Q 6.3 -6.5 7 -4.5 L 9 2 V 6.5 H 6.5 V 4.8 H -6.5 V 6.5 H -9 Z" fill="none" stroke="${s}" stroke-width="1.5" stroke-linejoin="round"/>
+          <circle cx="-5.5" cy="1.8" r="1.3" fill="${s}"/>
+          <circle cx="5.5" cy="1.8" r="1.3" fill="${s}"/>
+        `;
+      case 'gamepad':
+        return `
+          <path d="M -7 -4.5 H 7 Q 10 -4.5 10.5 0 L 11 4.5 Q 11 7 8.5 7 L 5.5 4.2 H -5.5 L -8.5 7 Q -11 7 -11 4.5 L -10.5 0 Q -10 -4.5 -7 -4.5 Z" fill="none" stroke="${s}" stroke-width="1.5" stroke-linejoin="round"/>
+          <line x1="-5.5" y1="-1" x2="-5.5" y2="2" stroke="${s}" stroke-width="1.4"/>
+          <line x1="-7" y1="0.5" x2="-4" y2="0.5" stroke="${s}" stroke-width="1.4"/>
+          <circle cx="5" cy="-0.5" r="1.1" fill="${s}"/>
+          <circle cx="7.2" cy="1.3" r="1.1" fill="${s}"/>
+        `;
+      case 'printer':
+        return `
+          <rect x="-5.5" y="-9" width="11" height="5" rx="1" fill="none" stroke="${s}" stroke-width="1.5"/>
+          <rect x="-9" y="-4" width="18" height="9" rx="2" fill="none" stroke="${s}" stroke-width="1.6"/>
+          <rect x="-5" y="2" width="10" height="6.5" rx="1" fill="var(--map-node-bg)" stroke="${s}" stroke-width="1.4"/>
+        `;
+      case 'wifi_ap':
+        return `
+          <path d="M -8.5 -2.5 A 12 12 0 0 1 8.5 -2.5" fill="none" stroke="${s}" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M -5.5 1.2 A 7.8 7.8 0 0 1 5.5 1.2" fill="none" stroke="${s}" stroke-width="1.8" stroke-linecap="round"/>
+          <path d="M -2.5 4.5 A 3.8 3.8 0 0 1 2.5 4.5" fill="none" stroke="${s}" stroke-width="1.8" stroke-linecap="round"/>
+          <circle cx="0" cy="7.5" r="1.5" fill="${s}"/>
+        `;
+      case 'smarthome':
+        return `
+          <path d="M -9 0 L 0 -8.5 L 9 0" fill="none" stroke="${s}" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M -6.8 -1.5 V 7.8 H 6.8 V -1.5" fill="none" stroke="${s}" stroke-width="1.6" stroke-linejoin="round"/>
+          <circle cx="0" cy="3" r="2" fill="${s}"/>
+        `;
+      case 'unknown':
+      default:
+        return `
+          <circle cx="0" cy="0" r="8.5" fill="${s}" opacity="0.9"/>
+          <text x="0" y="3.8" text-anchor="middle" fill="var(--map-node-bg)" font-size="11.5" font-weight="800">?</text>
+        `;
+    }
+  }
+
+  function sortTopoChildren(list) {
+    return list.slice().sort((a, b) => {
+      if (Boolean(a.active) !== Boolean(b.active)) return a.active ? -1 : 1;
+      const lt = (a.linkType || '').localeCompare(b.linkType || '');
+      if (lt !== 0) return lt;
+      return (a.name || '').localeCompare(b.name || '', 'fr', { sensitivity: 'base' });
+    });
+  }
+
+  function computeRadialLayout(root) {
+    const positions = new Map();
+    const links = [];
+    const allItems = [];
+
+    const rootPos = { x: 0, y: 0, fixed: true, radius: 34 };
+    positions.set(root.id, rootPos);
+    allItems.push({ node: root, pos: rootPos, parentId: null });
+
+    const directChildren = root.children || [];
+    const repeaters = sortTopoChildren(directChildren.filter((c) => c.role === 'repeater'));
+    const directDevices = sortTopoChildren(directChildren.filter((c) => c.role !== 'repeater'));
+
+    // Helper to flatten any grandchildren under a repeater
+    function collectRepeaterLeaves(rep) {
+      const out = [];
+      (rep.children || []).forEach((child) => {
+        out.push(child);
+        if (child.children && child.children.length > 0) {
+          child.children.forEach((gc) => out.push(gc));
+        }
+      });
+      return sortTopoChildren(out);
+    }
+
+    const repEntries = repeaters.map((rep) => ({
+      rep,
+      leaves: collectRepeaterLeaves(rep),
+    }));
+
+    // 1. Place direct devices around Livebox, reserving corridors for repeaters
+    let directMaxR = 145;
+    if (repeaters.length === 0) {
+      const n = directDevices.length;
+      if (n > 0) {
+        const stagger = n > 12;
+        const baseR = Math.max(168, (n * (stagger ? 66 : 104)) / (2 * Math.PI));
+        directMaxR = baseR + (stagger ? 32 : 0);
+        directDevices.forEach((d, i) => {
+          const angle = -Math.PI / 2 + (i * 2 * Math.PI) / n;
+          const r = stagger ? (i % 2 === 0 ? baseR - 18 : baseR + 32) : baseR;
+          const pos = { x: Math.cos(angle) * r, y: Math.sin(angle) * r, fixed: false, radius: 20 };
+          positions.set(d.id, pos);
+          links.push({ parent: root, child: d });
+          allItems.push({ node: d, pos, parentId: root.id });
+        });
+      }
+    } else {
+      // Choose aesthetically balanced repeater angles (matching Orange map for 2 repeaters: top-right & bottom-left)
+      const k = repEntries.length;
+      const repAngles = [];
+      if (k === 1) {
+        repAngles.push(-0.65); // ~ -37 deg (top-right)
+      } else if (k === 2) {
+        repAngles.push(-0.72, 2.42); // top-right (-41°) and bottom-left (+139°)
+      } else {
+        for (let i = 0; i < k; i++) {
+          let a = -0.68 + (i * 2 * Math.PI) / k;
+          while (a > Math.PI) a -= 2 * Math.PI;
+          repAngles.push(a);
+        }
+      }
+
+      // Sort repeater indices by angle so gaps between consecutive repeaters are well-ordered
+      const indexedAngles = repAngles.map((a, idx) => ({ a, idx })).sort((x, y) => x.a - y.a);
+      const corridor = Math.min(0.36, (Math.PI / k) * 0.35);
+
+      const gaps = [];
+      for (let i = 0; i < k; i++) {
+        const a1 = indexedAngles[i].a;
+        const a2 = i + 1 < k ? indexedAngles[i + 1].a : indexedAngles[0].a + 2 * Math.PI;
+        const start = a1 + corridor;
+        const end = a2 - corridor;
+        const span = Math.max(0.15, end - start);
+        gaps.push({ start, end, span, count: 0 });
+      }
+
+      const nDirect = directDevices.length;
+      if (nDirect > 0) {
+        const totalSpan = gaps.reduce((s, g) => s + g.span, 0);
+        // Allocate direct devices proportionally to gap angular width
+        let assigned = 0;
+        const remainders = gaps.map((g, idx) => {
+          const exact = (nDirect * g.span) / totalSpan;
+          const base = Math.floor(exact);
+          g.count = base;
+          assigned += base;
+          return { idx, rem: exact - base };
+        });
+        remainders.sort((a, b) => b.rem - a.rem);
+        for (let i = 0; i < nDirect - assigned; i++) {
+          gaps[remainders[i].idx].count++;
+        }
+
+        // Compute smallest angular step among gaps with devices
+        let minStep = Math.PI;
+        gaps.forEach((g) => {
+          if (g.count > 0) {
+            minStep = Math.min(minStep, g.span / g.count);
+          }
+        });
+        const staggerDirect = minStep < 0.48;
+        const baseDirectR = Math.max(
+          158,
+          Math.min(245, (staggerDirect ? 74 : 102) / Math.max(0.28, 2 * Math.sin(minStep / 2)))
+        );
+        directMaxR = baseDirectR + (staggerDirect ? 28 : 0);
+
+        let devCursor = 0;
+        gaps.forEach((g) => {
+          for (let j = 0; j < g.count; j++) {
+            const d = directDevices[devCursor++];
+            const angle = g.start + ((j + 0.5) * g.span) / g.count;
+            const r = staggerDirect ? (j % 2 === 0 ? baseDirectR - 14 : baseDirectR + 28) : baseDirectR;
+            const pos = { x: Math.cos(angle) * r, y: Math.sin(angle) * r, fixed: false, radius: 20 };
+            positions.set(d.id, pos);
+            links.push({ parent: root, child: d });
+            allItems.push({ node: d, pos, parentId: root.id });
+          }
+        });
+      } else {
+        directMaxR = 90;
+      }
+
+      // 2. Place each repeater & fan its child devices outward
+      repEntries.forEach(({ rep, leaves }, idx) => {
+        const angle = repAngles[idx];
+        const m = leaves.length;
+        const spread = m <= 1 ? 0 : (m === 2 ? 1.25 : Math.min(4.4, 0.95 + (m - 1) * 0.45));
+        const staggerLeaves = m > 6;
+        let rSub = 148;
+        if (m >= 2) {
+          const stepA = spread / (m - 1);
+          const denom = staggerLeaves ? 2 * Math.sin(Math.min(Math.PI / 2, stepA)) : 2 * Math.sin(stepA / 2);
+          rSub = Math.max(148, Math.min(280, (staggerLeaves ? 116 : 108) / Math.max(0.28, denom)));
+        }
+        const outerBonus = staggerLeaves ? 58 : (m > 4 ? 18 : 0);
+        const inwardReach = spread > Math.PI
+          ? (rSub + outerBonus) * Math.abs(Math.cos(spread / 2))
+          : 0;
+        const repDist = Math.max(265, directMaxR + inwardReach + 120);
+
+        const repPos = {
+          x: Math.cos(angle) * repDist,
+          y: Math.sin(angle) * repDist,
+          fixed: true,
+          radius: 25,
+        };
+        positions.set(rep.id, repPos);
+        links.push({ parent: root, child: rep });
+        allItems.push({ node: rep, pos: repPos, parentId: root.id });
+
+        leaves.forEach((leaf, j) => {
+          const leafAngle = m === 1 ? angle : angle - spread / 2 + (j * spread) / (m - 1);
+          const rLeaf = staggerLeaves
+            ? (j % 2 === 0 ? rSub : rSub + 58)
+            : (m > 4 && j % 2 === 1 ? rSub + 18 : rSub);
+          const leafPos = {
+            x: repPos.x + Math.cos(leafAngle) * rLeaf,
+            y: repPos.y + Math.sin(leafAngle) * rLeaf,
+            fixed: false,
+            radius: 20,
+          };
+          positions.set(leaf.id, leafPos);
+          links.push({ parent: rep, child: leaf });
+          allItems.push({ node: leaf, pos: leafPos, parentId: rep.id });
+        });
+      });
+    }
+
+    // 3. Gentle elliptical collision relaxation so circles + top/bottom labels never overlap
+    for (let iter = 0; iter < 40; iter++) {
+      let moved = false;
+      for (let i = 0; i < allItems.length; i++) {
+        for (let j = i + 1; j < allItems.length; j++) {
+          const A = allItems[i].pos;
+          const B = allItems[j].pos;
+          if (A.fixed && B.fixed) continue;
+          const extra = (A.radius + B.radius - 40) * 1.15;
+          const minDx = 110 + extra;
+          const minDy = 92 + extra;
+          let dx = B.x - A.x;
+          let dy = B.y - A.y;
+          if (Math.abs(dx) < 0.01 && Math.abs(dy) < 0.01) {
+            dx = 0.5;
+            dy = 0.5;
+          }
+          const nx = dx / minDx;
+          const ny = dy / minDy;
+          const dist = Math.hypot(nx, ny);
+          if (dist < 1.0 && dist > 0.0001) {
+            const overlap = (1.0 - dist) * 0.48;
+            const pushX = (nx / dist) * overlap * minDx;
+            const pushY = (ny / dist) * overlap * minDy;
+            if (!A.fixed && !B.fixed) {
+              A.x -= pushX * 0.5;
+              A.y -= pushY * 0.5;
+              B.x += pushX * 0.5;
+              B.y += pushY * 0.5;
+            } else if (!A.fixed) {
+              A.x -= pushX;
+              A.y -= pushY;
+            } else if (!B.fixed) {
+              B.x += pushX;
+              B.y += pushY;
+            }
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    // 4. Compute tight balanced viewBox centered neatly around the layout
+    let minX = -140, maxX = 140, minY = -120, maxY = 120;
+    allItems.forEach(({ pos, pos: { radius } }) => {
+      minX = Math.min(minX, pos.x - radius - 60);
+      maxX = Math.max(maxX, pos.x + radius + 60);
+      minY = Math.min(minY, pos.y - radius - 58);
+      maxY = Math.max(maxY, pos.y + radius + 54);
+    });
+    const padX = 55;
+    const padTop = 55;
+    const padBottom = 80; // room for bottom "Agrandir" pill
+    let vbX = minX - padX;
+    let vbY = minY - padTop;
+    let vbW = (maxX - minX) + padX * 2;
+    let vbH = (maxY - minY) + padTop + padBottom;
+    if (vbW < 760) {
+      const diff = 760 - vbW;
+      vbX -= diff / 2;
+      vbW = 760;
+    }
+    if (vbH < 520) {
+      const diff = 520 - vbH;
+      vbY -= diff / 2;
+      vbH = 520;
+    }
+
+    return { positions, links, allItems, viewBox: { x: vbX, y: vbY, w: vbW, h: vbH } };
+  }
+
+  function applyMapTransform() {
+    const world = $('map-world');
+    if (!world) return;
+    const { tx, ty, scale } = state.mapView;
+    world.setAttribute('transform', `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${scale.toFixed(4)})`);
+  }
+
+  function resetMapView() {
+    state.mapView = { scale: 1, tx: 0, ty: 0 };
+    applyMapTransform();
+  }
+
+  function zoomMap(factor) {
+    const next = Math.max(0.45, Math.min(3.2, state.mapView.scale * factor));
+    const ratio = next / state.mapView.scale;
+    state.mapView.scale = next;
+    state.mapView.tx *= ratio;
+    state.mapView.ty *= ratio;
+    applyMapTransform();
+  }
+
   function renderTopology() {
     renderTopologySvg();
     renderTopologyTree();
@@ -229,120 +751,393 @@
 
   function renderTopologySvg() {
     const svg = $('topology-svg');
-    const root = filterTopologyWithIp(state.topology);
+    const root = filterTopologyForMap(state.topology, state.mapFilter);
     if (!root) {
-      svg.innerHTML = `<text x="490" y="250" text-anchor="middle" fill="#94a3b8" font-size="14">Topologie en cours de chargement...</text>`;
+      svg.setAttribute('viewBox', '-380 -260 760 520');
+      svg.innerHTML = `<text x="0" y="0" text-anchor="middle" fill="#94a3b8" font-size="14">Topologie en cours de chargement...</text>`;
       return;
     }
 
     const isLight = document.documentElement.getAttribute('data-theme') === 'light';
-    const cardFill = isLight ? '#ffffff' : '#141a24';
+    const nodeBg = isLight ? '#ffffff' : '#172030';
     const textColor = isLight ? '#111827' : '#edf2f7';
     const mutedColor = isLight ? '#64748b' : '#94a3b8';
+    const offlineStroke = isLight ? '#cbd5e1' : '#64748b';
+    const offlineIcon = isLight ? '#9ca3af' : '#94a3b8';
+    const activeIcon = isLight ? '#111827' : '#f1f5f9';
+    const inactiveDot = isLight ? '#d1d5db' : '#334155';
+    const inactiveOpacity = isLight ? 0.62 : 0.72;
 
-    const directChildren = root.children || [];
-    const repeaters = directChildren.filter((c) => c.role === 'repeater');
-    const directDevices = directChildren.filter((c) => c.role !== 'repeater');
+    const layout = computeRadialLayout(root);
+    state.mapBaseViewBox = layout.viewBox;
+    const vb = layout.viewBox;
+    svg.setAttribute('viewBox', `${vb.x.toFixed(1)} ${vb.y.toFixed(1)} ${vb.w.toFixed(1)} ${vb.h.toFixed(1)}`);
 
-    // Collect bottom-level devices grouped by parent
-    const leafSlots = [];
-    directDevices.forEach((d) => leafSlots.push({ node: d, parentId: root.id }));
-    repeaters.forEach((rep) => {
-      (rep.children || []).forEach((d) => leafSlots.push({ node: d, parentId: rep.id }));
-    });
+    const nodeLookup = new Map();
+    layout.allItems.forEach((item) => nodeLookup.set(item.node.id, item.node));
 
-    const W = Math.max(980, leafSlots.length * 135 + 80);
-    const H = repeaters.length > 0 ? 500 : 370;
-    svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+    const defs = `
+      <defs>
+        <filter id="node-shadow" x="-30%" y="-30%" width="160%" height="160%">
+          <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#000000" flood-opacity="${isLight ? '0.12' : '0.45'}"/>
+        </filter>
+      </defs>
+    `;
 
-    const positions = new Map();
-    const rootPos = { x: W / 2, y: 66 };
-    positions.set(root.id, rootPos);
-
-    // Position repeaters on middle tier
-    const repY = 210;
-    repeaters.forEach((rep, idx) => {
-      const rx = ((idx + 1) / (repeaters.length + 1)) * (W - 160) + 80;
-      positions.set(rep.id, { x: rx, y: repY });
-    });
-
-    // Position leaf devices on bottom tier
-    const leafY = repeaters.length > 0 ? 390 : 255;
-    const step = W / Math.max(leafSlots.length, 1);
-    leafSlots.forEach((slot, idx) => {
-      const x = step * idx + step / 2;
-      const y = leafY + (idx % 2 === 0 ? -16 : 26);
-      positions.set(slot.node.id, { x, y });
-    });
-
-    const lines = [];
-    const nodes = [];
-
-    function drawLink(parentPos, childPos, node) {
-      const col = linkColor(node.linkType);
-      const isWifi = node.linkType !== 'eth';
+    // Draw radial links first (behind nodes)
+    const lines = layout.links.map(({ parent, child }) => {
+      const pPos = layout.positions.get(parent.id);
+      const cPos = layout.positions.get(child.id);
+      const isWifi = child.linkType !== 'eth';
+      const stroke = child.active ? linkColor(child.linkType) : offlineStroke;
       const dash = isWifi ? 'stroke-dasharray="6 5"' : '';
-      const midX = (parentPos.x + childPos.x) / 2;
-      const midY = (parentPos.y + childPos.y) / 2;
-      const pathD = `M ${parentPos.x} ${parentPos.y + 26} C ${parentPos.x} ${midY}, ${childPos.x} ${midY}, ${childPos.x} ${childPos.y - 24}`;
-      lines.push(`<path d="${pathD}" fill="none" stroke="${col}" stroke-width="${node.active ? 2.4 : 1.3}" ${dash} opacity="${node.active ? 0.9 : 0.35}" />`);
-      const lbl = node.rssi != null ? `${node.rssi} dBm` : (node.linkType === 'eth' ? 'ETH' : 'Wi-Fi');
-      lines.push(`<rect x="${midX - 24}" y="${midY - 9}" width="48" height="16" rx="8" fill="${cardFill}" stroke="${col}" stroke-width="1" opacity="0.92"/>`);
-      lines.push(`<text x="${midX}" y="${midY + 2}" text-anchor="middle" fill="${col}" font-size="9.5" font-weight="700">${esc(lbl)}</text>`);
+      const width = child.role === 'repeater'
+        ? (child.active ? 2.6 : 1.7)
+        : (child.active ? 2.0 : 1.5);
+      const opacity = child.active ? 0.92 : 0.65;
+      return `<line class="topo-link" data-parent="${esc(parent.id)}" data-child="${esc(child.id)}" x1="${pPos.x.toFixed(1)}" y1="${pPos.y.toFixed(1)}" x2="${cPos.x.toFixed(1)}" y2="${cPos.y.toFixed(1)}" stroke="${stroke}" stroke-width="${width}" ${dash} stroke-linecap="round" opacity="${opacity}"/>`;
+    });
+
+    // Draw circular nodes
+    const nodes = layout.allItems.map(({ node, pos }) => {
+      const r = pos.radius;
+      const isLivebox = node.role === 'livebox';
+      const isRepeater = node.role === 'repeater';
+      const isActive = isLivebox ? true : Boolean(node.active);
+      const isUnknown = !isLivebox && !isRepeater && node.trust === 'unknown';
+
+      const ringColor = isLivebox
+        ? (isLight ? '#1f2937' : '#ff7900')
+        : (isActive ? linkColor(node.linkType) : offlineStroke);
+      const iconColor = isActive ? activeIcon : offlineIcon;
+      const shortName = node.name.length > 18 ? node.name.slice(0, 17) + '…' : node.name;
+      const rawSub = isLivebox
+        ? (node.ipAddress || 'Passerelle')
+        : ((node.note && node.note.trim()) ? node.note.trim() : (node.ipAddress || ''));
+      const subLabel = rawSub.length > 20 ? rawSub.slice(0, 19) + '…' : rawSub;
+
+      const nameY = subLabel ? -(r + 16) : -(r + 9);
+      const subY = -(r + 6);
+
+      // Signal quality & 4 signal dots below circle
+      let footerSvg = '';
+      if (!isLivebox) {
+        const q = getSignalQuality(node);
+        const labelY = r + 13;
+        footerSvg += `<text class="topo-label-halo" x="0" y="${labelY}" text-anchor="middle" fill="${isActive ? mutedColor : offlineIcon}" font-size="8.8" font-weight="600">${esc(q.label)}</text>`;
+        if (isActive && q.dots > 0) {
+          const dotsY = r + 21;
+          const dotOffsets = [-9.75, -3.25, 3.25, 9.75];
+          footerSvg += dotOffsets.map((dx, idx) => {
+            const fill = idx < q.dots ? q.color : inactiveDot;
+            return `<circle cx="${dx}" cy="${dotsY}" r="2.1" fill="${fill}"/>`;
+          }).join('');
+        }
+      }
+
+      // Unknown warning badge on bottom-right rim
+      const unknownBadge = isUnknown
+        ? `
+          <g transform="translate(${(r * 0.76).toFixed(1)}, ${(r * 0.64).toFixed(1)})">
+            <circle cx="0" cy="0" r="7.5" fill="#f59e0b" stroke="${nodeBg}" stroke-width="1.8"/>
+            <text x="0" y="3.3" text-anchor="middle" fill="#111827" font-size="9.5" font-weight="800">!</text>
+          </g>
+        `
+        : '';
+
+      const iconScale = isLivebox ? 1.05 : (isRepeater ? 1.0 : 0.92);
+
+      return `
+        <g class="topo-node" data-id="${esc(node.id)}" data-role="${esc(node.role)}" transform="translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})" opacity="${isActive ? 1 : inactiveOpacity}">
+          <text class="topo-label-halo" x="0" y="${nameY}" text-anchor="middle" fill="${isActive ? textColor : offlineIcon}" font-size="${isLivebox ? '11.5' : '10.2'}" font-weight="700">${esc(shortName)}</text>
+          ${subLabel ? `<text class="topo-label-halo" x="0" y="${subY}" text-anchor="middle" fill="${isActive ? mutedColor : offlineIcon}" font-size="8.3" font-weight="500">${esc(subLabel)}</text>` : ''}
+          <circle class="topo-node-ring" cx="0" cy="0" r="${r}" fill="${nodeBg}" stroke="${ringColor}" stroke-width="${isLivebox ? 2.6 : (isRepeater ? 2.5 : 2.2)}" ${isActive ? 'filter="url(#node-shadow)"' : ''}/>
+          <g transform="scale(${iconScale})">
+            ${renderDeviceIconSvg(node, iconColor, isLight)}
+          </g>
+          ${unknownBadge}
+          ${footerSvg}
+        </g>
+      `;
+    });
+
+    const { tx, ty, scale } = state.mapView;
+    const emptyMsg = layout.allItems.length <= 1 && state.mapFilter !== 'all'
+      ? `<text x="0" y="74" text-anchor="middle" fill="${mutedColor}" font-size="12">Aucun équipement ne correspond au filtre sélectionné.</text>`
+      : '';
+
+    svg.innerHTML = `
+      ${defs}
+      <g id="map-world" transform="translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${scale.toFixed(4)})">
+        <g class="topo-links-layer">${lines.join('')}</g>
+        <g class="topo-nodes-layer">${nodes.join('')}</g>
+        ${emptyMsg}
+      </g>
+    `;
+
+    const tooltip = $('map-tooltip');
+    const viewport = $('map-viewport');
+
+    svg.querySelectorAll('.topo-node').forEach((el) => {
+      const id = el.dataset.id;
+      const role = el.dataset.role;
+      const node = nodeLookup.get(id);
+
+      el.addEventListener('click', (e) => {
+        if (state.mapDragMoved) return;
+        e.stopPropagation();
+        if (role === 'livebox') {
+          openGlobalBandwidthGraph();
+        } else if (id) {
+          openDeviceGraphs(id);
+        }
+      });
+
+      el.addEventListener('mouseenter', (e) => {
+        if (!node) return;
+        svg.querySelectorAll('.topo-link').forEach((ln) => {
+          if (ln.dataset.child === id || ln.dataset.parent === id) {
+            ln.classList.add('is-highlighted');
+          }
+        });
+        showMapTooltip(node, e, viewport, tooltip);
+      });
+
+      el.addEventListener('mousemove', (e) => {
+        if (!tooltip || tooltip.classList.contains('hidden')) return;
+        positionMapTooltip(e, viewport, tooltip);
+      });
+
+      el.addEventListener('mouseleave', () => {
+        svg.querySelectorAll('.topo-link.is-highlighted').forEach((ln) => ln.classList.remove('is-highlighted'));
+        if (tooltip) tooltip.classList.add('hidden');
+      });
+    });
+  }
+
+  function showMapTooltip(node, event, viewport, tooltip) {
+    if (!tooltip || !viewport) return;
+    const q = getSignalQuality(node);
+    const isLivebox = node.role === 'livebox';
+    const trustHtml = isLivebox
+      ? '<span class="pill pill-green" style="padding:1px 7px;font-size:10.5px;">Passerelle</span>'
+      : (node.trust === 'known'
+        ? '<span class="pill pill-green" style="padding:1px 7px;font-size:10.5px;">✓ Connu</span>'
+        : '<span class="pill pill-amber" style="padding:1px 7px;font-size:10.5px;">⚠ Inconnu</span>');
+
+    const rows = [];
+    if (node.note) rows.push(`<div class="map-tooltip-row"><span>Note</span><strong>${esc(node.note)}</strong></div>`);
+    if (node.ipAddress) rows.push(`<div class="map-tooltip-row"><span>IP</span><strong class="mono">${esc(node.ipAddress)}</strong></div>`);
+    if (!isLivebox && node.id) rows.push(`<div class="map-tooltip-row"><span>MAC</span><strong class="mono">${esc(node.id)}</strong></div>`);
+    if (node.vendor) rows.push(`<div class="map-tooltip-row"><span>Fabricant</span><strong>${esc(node.vendor)}</strong></div>`);
+    if (!isLivebox) {
+      const linkDesc = `${node.interfaceLabel || node.linkType || '—'}${node.rssi != null ? ` (${node.rssi} dBm)` : ''}`;
+      rows.push(`<div class="map-tooltip-row"><span>Lien</span><strong>${esc(linkDesc)}</strong></div>`);
+      rows.push(`<div class="map-tooltip-row"><span>Qualité</span><strong style="color:${q.color}">${esc(q.label)}</strong></div>`);
+      if (node.active) {
+        rows.push(`<div class="map-tooltip-row"><span>Débit</span><strong class="mono">↓ ${esc(formatRate(node.rxBytesPerSec))} · ↑ ${esc(formatRate(node.txBytesPerSec))}</strong></div>`);
+      }
     }
 
-    // Links: Root -> Repeaters & Root -> Direct Devices
-    repeaters.forEach((rep) => drawLink(rootPos, positions.get(rep.id), rep));
-    directDevices.forEach((d) => drawLink(rootPos, positions.get(d.id), d));
-    // Links: Repeaters -> Children
-    repeaters.forEach((rep) => {
-      const pPos = positions.get(rep.id);
-      (rep.children || []).forEach((d) => drawLink(pPos, positions.get(d.id), d));
+    const hint = isLivebox
+      ? 'Cliquer pour ouvrir la bande passante globale'
+      : 'Cliquer pour ouvrir les graphes de cet équipement';
+
+    tooltip.innerHTML = `
+      <div class="map-tooltip-title">
+        <span>${esc(node.name)}</span>
+        ${trustHtml}
+      </div>
+      ${rows.join('')}
+      <div class="map-tooltip-hint">${hint}</div>
+    `;
+    tooltip.classList.remove('hidden');
+    positionMapTooltip(event, viewport, tooltip);
+  }
+
+  function positionMapTooltip(event, viewport, tooltip) {
+    const rect = viewport.getBoundingClientRect();
+    const tw = tooltip.offsetWidth || 220;
+    const th = tooltip.offsetHeight || 120;
+    let left = event.clientX - rect.left + 16;
+    let top = event.clientY - rect.top - th / 2;
+    if (left + tw > rect.width - 12) {
+      left = event.clientX - rect.left - tw - 16;
+    }
+    left = Math.max(10, Math.min(rect.width - tw - 10, left));
+    top = Math.max(10, Math.min(rect.height - th - 10, top));
+    tooltip.style.left = `${left}px`;
+    tooltip.style.top = `${top}px`;
+  }
+
+  function initMapControls() {
+    const svg = $('topology-svg');
+    const filterBtn = $('btn-map-filter');
+    const filterMenu = $('map-filter-menu');
+    const filterBadge = $('map-filter-active-label');
+    const helpBtn = $('btn-map-help');
+    const helpPop = $('map-help-popover');
+    const mapCard = $('map-card');
+    const expandBtn = $('btn-map-expand');
+    const expandLabel = $('map-expand-label');
+
+    if (!svg) return;
+
+    // Filter popover toggle
+    if (filterBtn && filterMenu) {
+      filterBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const open = filterMenu.classList.toggle('hidden') === false;
+        filterBtn.setAttribute('aria-expanded', String(open));
+        if (helpPop) {
+          helpPop.classList.add('hidden');
+          if (helpBtn) helpBtn.setAttribute('aria-expanded', 'false');
+        }
+      });
+
+      filterMenu.querySelectorAll('.map-filter-item').forEach((item) => {
+        item.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const key = item.dataset.mapFilter || 'all';
+          state.mapFilter = key;
+          filterMenu.querySelectorAll('.map-filter-item').forEach((b) => b.classList.toggle('active', b === item));
+          const lbl = MAP_FILTER_LABELS[key] || '';
+          if (filterBadge) {
+            filterBadge.textContent = lbl;
+            filterBadge.classList.toggle('hidden', !lbl);
+          }
+          filterMenu.classList.add('hidden');
+          filterBtn.setAttribute('aria-expanded', 'false');
+          resetMapView();
+          renderTopologySvg();
+        });
+      });
+    }
+
+    // Help popover toggle
+    if (helpBtn && helpPop) {
+      helpBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const open = helpPop.classList.toggle('hidden') === false;
+        helpBtn.setAttribute('aria-expanded', String(open));
+        if (filterMenu) {
+          filterMenu.classList.add('hidden');
+          if (filterBtn) filterBtn.setAttribute('aria-expanded', 'false');
+        }
+      });
+    }
+
+    // Close popovers on outside click
+    document.addEventListener('click', () => {
+      if (filterMenu && !filterMenu.classList.contains('hidden')) {
+        filterMenu.classList.add('hidden');
+        if (filterBtn) filterBtn.setAttribute('aria-expanded', 'false');
+      }
+      if (helpPop && !helpPop.classList.contains('hidden')) {
+        helpPop.classList.add('hidden');
+        if (helpBtn) helpBtn.setAttribute('aria-expanded', 'false');
+      }
     });
 
-    // Draw Livebox root card
-    nodes.push(`
-      <g class="topo-node" transform="translate(${rootPos.x - 105}, ${rootPos.y - 30})">
-        <rect width="210" height="60" rx="14" fill="${cardFill}" stroke="#FF7900" stroke-width="2.5"/>
-        <text x="105" y="24" text-anchor="middle" fill="#FF7900" font-size="13.5" font-weight="700">🟠 ${esc(root.name)}</text>
-        <text x="105" y="43" text-anchor="middle" fill="${mutedColor}" font-size="11">${esc(root.ipAddress || 'Passerelle')}</text>
-      </g>
-    `);
+    // Bottom-right FAB actions
+    const refreshBtn = $('btn-map-refresh');
+    if (refreshBtn) refreshBtn.addEventListener('click', () => refreshLiveViews());
+    const recenterBtn = $('btn-map-recenter');
+    if (recenterBtn) recenterBtn.addEventListener('click', () => resetMapView());
+    const zoomInBtn = $('btn-map-zoom-in');
+    if (zoomInBtn) zoomInBtn.addEventListener('click', () => zoomMap(1.22));
+    const zoomOutBtn = $('btn-map-zoom-out');
+    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => zoomMap(1 / 1.22));
 
-    // Draw Repeaters
-    repeaters.forEach((rep) => {
-      const pos = positions.get(rep.id);
-      nodes.push(`
-        <g class="topo-node" data-mac="${esc(rep.id)}" transform="translate(${pos.x - 90}, ${pos.y - 26})">
-          <rect width="180" height="52" rx="12" fill="${cardFill}" stroke="#06b6d4" stroke-width="2"/>
-          <text x="90" y="21" text-anchor="middle" fill="${textColor}" font-size="12" font-weight="700">📡 ${esc(rep.name.slice(0, 22))}</text>
-          <text x="90" y="38" text-anchor="middle" fill="${mutedColor}" font-size="10.5">${esc(rep.interfaceLabel)} · ${esc(rep.ipAddress || '')}</text>
-        </g>
-      `);
+    // Bottom-center Agrandir / Réduire toggle
+    function setExpanded(expanded) {
+      state.mapExpanded = expanded;
+      if (mapCard) mapCard.classList.toggle('is-expanded', expanded);
+      if (expandLabel) expandLabel.textContent = expanded ? 'Réduire' : 'Agrandir';
+      if (expandBtn) expandBtn.title = expanded ? 'Réduire la carte' : 'Agrandir la carte en plein écran';
+    }
+    if (expandBtn) {
+      expandBtn.addEventListener('click', () => setExpanded(!state.mapExpanded));
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && state.mapExpanded) {
+        setExpanded(false);
+      }
     });
 
-    // Draw Leaf Devices
-    leafSlots.forEach(({ node }) => {
-      const pos = positions.get(node.id);
-      const isUnknown = node.trust === 'unknown';
-      const stroke = isUnknown ? '#f59e0b' : (node.active ? '#22c55e' : '#475569');
-      const shortName = node.name.length > 17 ? node.name.slice(0, 16) + '…' : node.name;
-      const bw = node.active ? `↓${formatRate(node.rxBytesPerSec)}` : 'Hors ligne';
-      nodes.push(`
-        <g class="topo-node" data-mac="${esc(node.id)}" transform="translate(${pos.x - 62}, ${pos.y - 26})">
-          <rect width="124" height="58" rx="10" fill="${cardFill}" stroke="${stroke}" stroke-width="${isUnknown ? 2.2 : 1.5}" opacity="${node.active ? 1 : 0.65}"/>
-          <circle cx="13" cy="14" r="4.2" fill="${node.active ? '#22c55e' : '#64748b'}"/>
-          <text x="23" y="18" fill="${textColor}" font-size="11" font-weight="600">${esc(shortName)}</text>
-          <text x="10" y="34" fill="${mutedColor}" font-size="9.5">${esc(node.ipAddress || node.id.slice(-8))}</text>
-          <text x="10" y="48" fill="${isUnknown ? '#f59e0b' : '#06b6d4'}" font-size="9.5" font-weight="600">${isUnknown ? '⚠ Inconnu' : esc(bw)}</text>
-        </g>
-      `);
+    // Drag-to-pan on SVG canvas
+    let dragging = false;
+    let startX = 0;
+    let startY = 0;
+    let startTx = 0;
+    let startTy = 0;
+
+    svg.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0) return;
+      dragging = true;
+      state.mapDragMoved = false;
+      startX = e.clientX;
+      startY = e.clientY;
+      startTx = state.mapView.tx;
+      startTy = state.mapView.ty;
+      svg.classList.add('is-dragging');
+      if (svg.setPointerCapture) {
+        try { svg.setPointerCapture(e.pointerId); } catch (_) {}
+      }
     });
 
-    svg.innerHTML = lines.join('') + nodes.join('');
-    svg.querySelectorAll('.topo-node[data-mac]').forEach((el) => {
-      el.addEventListener('click', () => openDeviceGraphs(el.dataset.mac));
+    svg.addEventListener('pointermove', (e) => {
+      if (!dragging) return;
+      const dxPx = e.clientX - startX;
+      const dyPx = e.clientY - startY;
+      if (Math.hypot(dxPx, dyPx) > 4) {
+        state.mapDragMoved = true;
+      }
+      const rect = svg.getBoundingClientRect();
+      const vb = state.mapBaseViewBox;
+      const pxPerUnit = Math.min(rect.width / vb.w, rect.height / vb.h) || 1;
+      state.mapView.tx = startTx + dxPx / pxPerUnit;
+      state.mapView.ty = startTy + dyPx / pxPerUnit;
+      applyMapTransform();
     });
+
+    function endDrag(e) {
+      if (!dragging) return;
+      dragging = false;
+      svg.classList.remove('is-dragging');
+      if (svg.releasePointerCapture) {
+        try { svg.releasePointerCapture(e.pointerId); } catch (_) {}
+      }
+      if (state.mapDragMoved) {
+        setTimeout(() => { state.mapDragMoved = false; }, 60);
+      }
+    }
+    svg.addEventListener('pointerup', endDrag);
+    svg.addEventListener('pointercancel', endDrag);
+
+    // Wheel zoom centered on cursor
+    svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const factor = e.deltaY < 0 ? 1.12 : 1 / 1.12;
+      const nextScale = Math.max(0.45, Math.min(3.2, state.mapView.scale * factor));
+      const actualFactor = nextScale / state.mapView.scale;
+      if (Math.abs(actualFactor - 1) < 1e-4) return;
+
+      const rect = svg.getBoundingClientRect();
+      const vb = state.mapBaseViewBox;
+      const pxPerUnit = Math.min(rect.width / vb.w, rect.height / vb.h) || 1;
+      const renderedW = vb.w * pxPerUnit;
+      const renderedH = vb.h * pxPerUnit;
+      const offX = (rect.width - renderedW) / 2;
+      const offY = (rect.height - renderedH) / 2;
+      const svgX = vb.x + (e.clientX - rect.left - offX) / pxPerUnit;
+      const svgY = vb.y + (e.clientY - rect.top - offY) / pxPerUnit;
+
+      state.mapView.tx = svgX - (svgX - state.mapView.tx) * actualFactor;
+      state.mapView.ty = svgY - (svgY - state.mapView.ty) * actualFactor;
+      state.mapView.scale = nextScale;
+      applyMapTransform();
+    }, { passive: false });
   }
 
   function renderTopologyTree() {
@@ -1363,6 +2158,7 @@
   // ---------------- Boot ----------------
   function init() {
     initTheme();
+    initMapControls();
     initConfigForms();
 
     document.querySelectorAll('.tab').forEach((btn) => {

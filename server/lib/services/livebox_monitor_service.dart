@@ -27,7 +27,7 @@ class _ByteCounter {
 /// - Maintains Livebox -> Repeaters -> Eth/Wi-Fi -> Devices topology tree.
 /// - Detects behavioral anomalies and dispatches SMTP alerts with cooldown.
 class LiveboxMonitorService {
-  static const String appVersion = '1.2.0';
+  static const String appVersion = '1.2.1';
 
   static final RegExp _macPattern =
       RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
@@ -1836,8 +1836,17 @@ class LiveboxMonitorService {
       if (dbDev.name.isNotEmpty) json['name'] = dbDev.name;
       json['active'] = dbDev.active;
       if (dbDev.rssi != null) json['rssi'] = dbDev.rssi;
+      if (dbDev.linkSpeedMbps != null) {
+        json['linkSpeedMbps'] = dbDev.linkSpeedMbps;
+      }
+      final currentType = (json['deviceType']?.toString() ?? '').trim();
+      if ((currentType.isEmpty || currentType.toLowerCase() == 'unknown') &&
+          dbDev.deviceType.isNotEmpty) {
+        json['deviceType'] = dbDev.deviceType;
+      }
     }
     json['trust'] = dbDev?.trust.name ?? node.trust;
+    json['note'] = dbDev?.note ?? '';
     json['rxBytesPerSec'] = dbDev?.rxBytesPerSec ?? 0;
     json['txBytesPerSec'] = dbDev?.txBytesPerSec ?? 0;
     json['vendor'] = dbDev?.vendor ?? '';

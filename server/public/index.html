@@ -20,7 +20,7 @@
       <div>
         <div class="brand-title">
           Livebox Monitor <span class="muted">Server</span>
-          <span id="app-version" class="version-badge mono">v1.2.0</span>
+          <span id="app-version" class="version-badge mono">v1.2.1</span>
         </div>
         <div id="header-subtitle" class="brand-sub">Connexion en cours...</div>
       </div>
@@ -87,11 +87,11 @@
       </div>
 
       <div class="topology-layout">
-        <div class="card map-card">
+        <div id="map-card" class="card map-card">
           <div class="card-header">
             <div>
               <h2>Carte visuelle des équipements</h2>
-              <p class="muted-sm">Affiche uniquement les équipements avec IP · cliquez sur un nœud pour ses graphes</p>
+              <p class="muted-sm">Topologie radiale autour de la Livebox · cliquez sur un nœud pour ses graphes</p>
             </div>
             <div class="legend">
               <span id="topo-autorefresh-badge" class="pill pill-neutral">↻ Auto 10s</span>
@@ -99,11 +99,97 @@
               <span><i class="leg-line leg-wifi6"></i> Wi-Fi 6 GHz</span>
               <span><i class="leg-line leg-wifi5"></i> Wi-Fi 5 GHz</span>
               <span><i class="leg-line leg-wifi24"></i> Wi-Fi 2.4 GHz</span>
+              <span><i class="leg-line leg-guest"></i> Invité</span>
+              <span><i class="leg-line leg-offline"></i> Déconnecté</span>
               <span><i class="leg-dot leg-unknown"></i> Inconnu</span>
             </div>
           </div>
-          <div class="svg-wrapper">
-            <svg id="topology-svg" class="topology-svg" viewBox="0 0 980 500" preserveAspectRatio="xMidYMid meet"></svg>
+          <div id="map-viewport" class="svg-wrapper map-viewport">
+            <!-- Top-left: Filtrer par -->
+            <div class="map-ctrl-top-left">
+              <button type="button" id="btn-map-filter" class="map-filter-btn" aria-expanded="false" title="Filtrer les équipements affichés sur la carte">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                  <path d="M3 4.5C3 3.67 3.67 3 4.5 3h15c.83 0 1.5.67 1.5 1.5 0 .38-.14.74-.4 1.02L14 12.66V19.5a1 1 0 0 1-.45.83l-2.5 1.67A1 1 0 0 1 9.5 21.17v-8.51L3.4 5.52A1.5 1.5 0 0 1 3 4.5z"/>
+                </svg>
+                <span>Filtrer par</span>
+                <span id="map-filter-active-label" class="map-filter-pill hidden"></span>
+              </button>
+              <div id="map-filter-menu" class="map-popover map-filter-menu hidden" role="menu">
+                <button type="button" class="map-filter-item active" data-map-filter="all">Tous (avec IP)</button>
+                <button type="button" class="map-filter-item" data-map-filter="active">Actifs uniquement</button>
+                <button type="button" class="map-filter-item" data-map-filter="offline">Déconnectés uniquement</button>
+                <div class="map-filter-sep"></div>
+                <button type="button" class="map-filter-item" data-map-filter="eth"><i class="leg-line leg-eth"></i> Ethernet</button>
+                <button type="button" class="map-filter-item" data-map-filter="wifi6"><i class="leg-line leg-wifi6"></i> Wi-Fi 6 GHz</button>
+                <button type="button" class="map-filter-item" data-map-filter="wifi5"><i class="leg-line leg-wifi5"></i> Wi-Fi 5 GHz</button>
+                <button type="button" class="map-filter-item" data-map-filter="wifi24"><i class="leg-line leg-wifi24"></i> Wi-Fi 2.4 GHz</button>
+                <button type="button" class="map-filter-item" data-map-filter="guest"><i class="leg-line leg-guest"></i> Wi-Fi Invité</button>
+                <div class="map-filter-sep"></div>
+                <button type="button" class="map-filter-item" data-map-filter="known">✓ Connus</button>
+                <button type="button" class="map-filter-item" data-map-filter="unknown">⚠ Inconnus</button>
+              </div>
+            </div>
+
+            <!-- Top-right: Aide / Légende -->
+            <div class="map-ctrl-top-right">
+              <button type="button" id="btn-map-help" class="map-icon-btn map-help-btn" aria-expanded="false" title="Légende et aide de la carte">?</button>
+              <div id="map-help-popover" class="map-popover map-help-popover hidden">
+                <div class="map-help-title">Légende de la carte</div>
+                <div class="map-help-list">
+                  <div><i class="leg-line leg-eth"></i> <strong>Ethernet</strong> (trait plein cyan)</div>
+                  <div><i class="leg-line leg-wifi6"></i> <strong>Wi-Fi 6 GHz</strong> (pointillés violets)</div>
+                  <div><i class="leg-line leg-wifi5"></i> <strong>Wi-Fi 5 GHz</strong> (pointillés oranges)</div>
+                  <div><i class="leg-line leg-wifi24"></i> <strong>Wi-Fi 2.4 GHz</strong> (pointillés verts)</div>
+                  <div><i class="leg-line leg-guest"></i> <strong>Wi-Fi Invité</strong> (pointillés roses)</div>
+                  <div><i class="leg-line leg-offline"></i> <strong>Déconnecté</strong> (grisé)</div>
+                  <div><i class="leg-dot leg-unknown"></i> <strong>Badge !</strong> : équipement inconnu</div>
+                </div>
+                <div class="map-help-sep"></div>
+                <div class="map-help-hint">
+                  • Glisser pour déplacer · Molette ou +/- pour zoomer<br/>
+                  • Cliquer sur un appareil pour ses graphes<br/>
+                  • Cliquer sur la Livebox pour le débit global
+                </div>
+              </div>
+            </div>
+
+            <svg id="topology-svg" class="topology-svg" viewBox="-460 -320 920 640" preserveAspectRatio="xMidYMid meet"></svg>
+            <div id="map-tooltip" class="map-tooltip hidden"></div>
+
+            <!-- Bottom-right: Refresh, Recenter, Zoom +/- -->
+            <div class="map-ctrl-bottom-right">
+              <button type="button" id="btn-map-refresh" class="map-fab map-fab-dark" title="Actualiser la topologie">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
+                  <polyline points="21 3 21 9 15 9"/>
+                </svg>
+              </button>
+              <button type="button" id="btn-map-recenter" class="map-fab" title="Recentrer la carte">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="5"/>
+                  <line x1="12" y1="2" x2="12" y2="6"/>
+                  <line x1="12" y1="18" x2="12" y2="22"/>
+                  <line x1="2" y1="12" x2="6" y2="12"/>
+                  <line x1="18" y1="12" x2="22" y2="12"/>
+                </svg>
+              </button>
+              <div class="map-zoom-group">
+                <button type="button" id="btn-map-zoom-in" class="map-zoom-btn" title="Zoomer">+</button>
+                <div class="map-zoom-divider"></div>
+                <button type="button" id="btn-map-zoom-out" class="map-zoom-btn" title="Dézoomer">−</button>
+              </div>
+            </div>
+
+            <!-- Bottom-center: Agrandir / Réduire -->
+            <button type="button" id="btn-map-expand" class="map-expand-btn" title="Agrandir la carte en plein écran">
+              <svg id="map-expand-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M15 3h6v6"/>
+                <path d="M9 21H3v-6"/>
+                <path d="M21 3l-7 7"/>
+                <path d="M3 21l7-7"/>
+              </svg>
+              <span id="map-expand-label">Agrandir</span>
+            </button>
           </div>
         </div>
 

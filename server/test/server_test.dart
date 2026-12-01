@@ -405,6 +405,22 @@ void main() {
       final updated = service.tagDevice(newDev.mac, DeviceTrust.known, note: 'OK');
       expect(updated?.trust, equals(DeviceTrust.known));
       expect(updated?.note, equals('OK'));
+
+      // Verify enriched topology includes device note & trust for radial map display
+      Map<String, dynamic>? findNode(Map<String, dynamic> node, String mac) {
+        if (node['id'] == mac) return node;
+        for (final c in (node['children'] as List? ?? const [])) {
+          final hit = findNode(c as Map<String, dynamic>, mac);
+          if (hit != null) return hit;
+        }
+        return null;
+      }
+
+      final topoAfterTag = service.getTopology();
+      final taggedNode = findNode(topoAfterTag, newDev.mac);
+      expect(taggedNode, isNotNull);
+      expect(taggedNode?['trust'], equals('known'));
+      expect(taggedNode?['note'], equals('OK'));
     });
 
     test('returns global aggregated bandwidth history for 1h, 6h, 24h, and 7d (168h)',
