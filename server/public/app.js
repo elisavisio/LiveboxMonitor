@@ -600,7 +600,10 @@
       if (bwSubtitle) {
         bwSubtitle.textContent = 'Bande passante totale consommée par l\'ensemble des équipements : descendant (cyan) et montant (orange)';
       }
-      if (!detail || detail.scope !== 'all') return;
+      if (!detail || detail.scope !== 'all') {
+        $('graph-device-meta').innerHTML = '<span><strong>Périmètre :</strong> Ensemble des équipements · Chargement...</span>';
+        return;
+      }
       const rangeLbl = formatRangeLabel(detail.hours || state.graphHours);
       $('graph-device-meta').innerHTML = `
         <span><strong>Périmètre :</strong> Ensemble des équipements</span>
@@ -1171,6 +1174,14 @@
     document.querySelectorAll('.tab').forEach((btn) => {
       btn.addEventListener('click', () => switchTab(btn.dataset.tab));
     });
+
+    const bwKpiBtn = $('btn-kpi-bandwidth-graph');
+    if (bwKpiBtn) {
+      bwKpiBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        openGlobalBandwidthGraph();
+      });
+    }
 
     const bwKpiCard = $('kpi-card-bandwidth');
     if (bwKpiCard) {

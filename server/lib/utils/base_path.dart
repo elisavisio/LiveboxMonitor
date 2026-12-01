@@ -81,9 +81,12 @@ class BasePathConfig {
     return clone.change(path: seg);
   }
 
-  /// Injects `window.__LBM_BASE_PATH__` and prefixes root-relative asset URLs
-  /// inside `public/index.html` so CSS/JS/favicons load under [basePath].
-  String rewriteIndexHtml(String html) {
+  /// Injects `window.__LBM_BASE_PATH__`, prefixes root-relative asset URLs
+  /// inside `public/index.html` so CSS/JS/favicons load under [basePath], and
+  /// optionally appends `?v=<assetVersion>` to `/styles.css` and `/app.js` so
+  /// browsers and reverse proxies immediately fetch updated UI bundles on
+  /// server upgrades.
+  String rewriteIndexHtml(String html, {String? assetVersion}) {
     final baseJson = jsonEncode(basePath);
     final injectScript = '<script>window.__LBM_BASE_PATH__=$baseJson;</script>';
 
@@ -91,17 +94,25 @@ class BasePathConfig {
         ? html.replaceFirst('</head>', '  $injectScript\n</head>')
         : '$injectScript\n$html';
 
-    if (!isRoot) {
-      for (final asset in const [
-        '/styles.css',
-        '/app.js',
-        '/favicon.png',
-        '/favicon.ico',
-        '/apple-touch-icon.png',
-      ]) {
+    final versionQuery =
+        (assetVersion != null && assetVersion.trim().isNotEmpty)
+            ? '?v=${Uri.encodeQueryComponent(assetVersion.trim())}'
+            : '';
+
+    for (final asset in const [
+      '/styles.css',
+      '/app.js',
+      '/favicon.png',
+      '/favicon.ico',
+      '/apple-touch-icon.png',
+    ]) {
+      final isCacheBusted = asset == '/styles.css' || asset == '/app.js';
+      final suffix = isCacheBusted ? versionQuery : '';
+      final target = '$basePath$asset$suffix';
+      if (target != asset) {
         out = out
-            .replaceAll('href="$asset"', 'href="$basePath$asset"')
-            .replaceAll('src="$asset"', 'src="$basePath$asset"');
+            .replaceAll('href="$asset"', 'href="$target"')
+            .replaceAll('src="$asset"', 'src="$target"');
       }
     }
     return out;

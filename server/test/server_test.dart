@@ -666,6 +666,16 @@ void main() {
       expect(rewritten, contains('src="/livebox/app.js"'));
       expect(rewritten, contains('href="/livebox/favicon.png"'));
       expect(rewritten, contains('src="/livebox/favicon.png"'));
+
+      final versioned = cfg.rewriteIndexHtml(sample, assetVersion: '1.1.6');
+      expect(versioned, contains('href="/livebox/styles.css?v=1.1.6"'));
+      expect(versioned, contains('src="/livebox/app.js?v=1.1.6"'));
+      expect(versioned, contains('href="/livebox/favicon.png"'));
+
+      final rootVersioned = BasePathConfig.fromRaw(null)
+          .rewriteIndexHtml(sample, assetVersion: '1.1.6');
+      expect(rootVersioned, contains('href="/styles.css?v=1.1.6"'));
+      expect(rootVersioned, contains('src="/app.js?v=1.1.6"'));
     });
 
     test('stripPrefixMiddleware handles exact prefix, nested routes, and already-stripped passthrough',
