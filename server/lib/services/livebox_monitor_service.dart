@@ -8,6 +8,7 @@ import 'package:livebox_client/livebox_client.dart';
 import '../models/server_models.dart';
 import '../storage/monitor_database.dart';
 import '../storage/secret_vault.dart';
+import 'anomaly_detector.dart';
 import 'email_notifier.dart';
 
 class _ByteCounter {
@@ -24,9 +25,9 @@ class _ByteCounter {
 /// - Primarily driven by Livebox event channel (`Devices.Device`, `HomeLan`).
 /// - Tracks per-device presence spans and Rx/Tx bandwidth samples in SQLite.
 /// - Maintains Livebox -> Repeaters -> Eth/Wi-Fi -> Devices topology tree.
-/// - Dispatches SMTP alerts whenever a new unknown device joins the network.
+/// - Detects behavioral anomalies and dispatches SMTP alerts with cooldown.
 class LiveboxMonitorService {
-  static const String appVersion = '1.1.6';
+  static const String appVersion = '1.2.0';
 
   static final RegExp _macPattern =
       RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
@@ -48,6 +49,7 @@ class LiveboxMonitorService {
   MonitorDatabase? _demoDb;
   final SecretVault vault;
   final EmailNotifier emailNotifier;
+  final AnomalyDetector _anomalyDetector;
   final String? dashboardUrl;
   final Duration eventWatchdogInterval;
 
@@ -98,10 +100,12 @@ class LiveboxMonitorService {
     required MonitorDatabase db,
     required this.vault,
     EmailNotifier? emailNotifier,
+    AnomalyDetector? anomalyDetector,
     this.dashboardUrl,
     this.eventWatchdogInterval = const Duration(minutes: 2),
   })  : _liveDb = db,
-        emailNotifier = emailNotifier ?? EmailNotifier();
+        emailNotifier = emailNotifier ?? EmailNotifier(),
+        _anomalyDetector = anomalyDetector ?? AnomalyDetector();
 
   /// Returns an isolated in-memory database when in Demo Mode so real Livebox
   /// persistent storage is never polluted with simulated devices or history.
@@ -114,6 +118,8 @@ class LiveboxMonitorService {
   String get statusMessage => _statusMessage;
   LiveboxCredentials get liveboxConfig => _liveboxConfig;
   SmtpConfig get smtpConfig => _smtpConfig;
+  AnomalyConfig get anomalyConfig => _anomalyDetector.config;
+  AnomalyDetector get anomalyDetector => _anomalyDetector;
 
   Future<void> start() async {
     if (_running) return;
@@ -124,6 +130,7 @@ class LiveboxMonitorService {
     final savedSmtp = await vault.loadSmtpConfig();
 
     _smtpConfig = _applySmtpEnvDefaults(savedSmtp);
+    _anomalyDetector.updateConfig(_liveDb.loadAnomalyConfig());
     if (savedLb != null) {
       _liveboxConfig = savedLb;
     } else {
@@ -207,6 +214,7 @@ class LiveboxMonitorService {
     _lastStatEventLogMs.clear();
     _wifiIntfKeys.clear();
     _notifiedMacs.clear();
+    _anomalyDetector.resetState();
     if (_demoDb != null) {
       _demoDb!.close();
       _demoDb = null;
@@ -580,12 +588,22 @@ class LiveboxMonitorService {
   Future<void> _handleLiveboxEvent(Map<String, dynamic> event) =>
       processLiveboxEvent(event);
 
+  static bool _parseBool(dynamic raw) {
+    if (raw is bool) return raw;
+    if (raw is num) return raw != 0;
+    final s = raw?.toString().trim().toLowerCase() ?? '';
+    return s == '1' || s == 'true' || s == 'yes';
+  }
+
   /// Parses and processes a single raw Livebox event from `eventRequest`.
   ///
   /// Real Orange Livebox payloads wrap `{handler, object}` inside `event['data']`.
   /// Supports both wrapped (`{data: {handler, object}}`) and direct envelopes.
-  Future<void> processLiveboxEvent(Map<String, dynamic> event) async {
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
+  Future<void> processLiveboxEvent(
+    Map<String, dynamic> event, {
+    int? nowMsOverride,
+  }) async {
+    final nowMs = nowMsOverride ?? DateTime.now().millisecondsSinceEpoch;
     final data = event['data'] is Map
         ? Map<String, dynamic>.from(event['data'] as Map)
         : event;
@@ -600,8 +618,14 @@ class LiveboxMonitorService {
 
     _eventsReceived++;
 
-    // 1. HomeLan interface statistics events (e.g. HomeLan.Interface.eth0.Stats)
+    // 1. HomeLan events
     if (handler.startsWith('HomeLan')) {
+      // Filter noisy internal Livebox measure-counter ticks (HomeLan.Device.* NumberOfStoredMeasures)
+      if (handler.startsWith('HomeLan.Device.') &&
+          attrs.length == 1 &&
+          attrs.containsKey('NumberOfStoredMeasures')) {
+        return;
+      }
       final intfName = handler
           .replaceFirst('HomeLan.Interface.', '')
           .replaceFirst('.Stats', '');
@@ -666,10 +690,11 @@ class LiveboxMonitorService {
         final parsedTs =
             DateTime.tryParse(effectiveAttrs['Timestamp']?.toString() ?? '')
                 ?.millisecondsSinceEpoch;
-        final sampleTs =
-            (parsedTs != null && (nowMs - parsedTs).abs() < 3600000)
-                ? parsedTs
-                : nowMs;
+        final sampleTs = (nowMsOverride == null &&
+                parsedTs != null &&
+                (nowMs - parsedTs).abs() < 3600000)
+            ? parsedTs
+            : nowMs;
         final hasFreshWifiStats =
             (nowMs - (_lastWifiStatsMs[mac] ?? 0)) < 15000;
         final rates = _recordByteCounter(
@@ -682,6 +707,25 @@ class LiveboxMonitorService {
         );
         if (!hasFreshWifiStats && rates != null) {
           _broadcast('overview', getOverview());
+        }
+
+        // Check packet error bursts reported in Statistics events
+        final deltaRxErr = (effectiveAttrs['DeltaRxErrors'] as num?)?.toInt() ?? 0;
+        final deltaTxErr = (effectiveAttrs['DeltaTxErrors'] as num?)?.toInt() ?? 0;
+        if (deltaRxErr > 0 || deltaTxErr > 0) {
+          final dev = db.getDevice(mac);
+          if (dev != null) {
+            final errAnomaly = _anomalyDetector.evaluatePacketErrors(
+              db,
+              dev,
+              deltaRxErrors: deltaRxErr,
+              deltaTxErrors: deltaTxErr,
+              nowMs: nowMs,
+            );
+            if (errAnomaly != null) {
+              await _handleDetectedAnomalies(dev, [errAnomaly], nowMs: nowMs);
+            }
+          }
         }
 
         // Log a throttled Statistics event (max 1 per 30s per device) so the
@@ -732,14 +776,30 @@ class LiveboxMonitorService {
 
     // 3. Device lifecycle / state / IP / name / RSSI events
     final existing = db.getDevice(mac);
+    final previousLastSeenMs = existing?.lastSeenMs;
+
+    // Only explicit device deletion reasons mark a device offline;
+    // ip_address_deleted (e.g. IPv6 SLAAC expiry) must NOT mark the device offline!
+    final isDeviceDeleted = reason == 'device_deleted' ||
+        reason == 'eth_device_deleted' ||
+        reason == 'wifi_device_deleted';
+    final isIpDeleted = reason == 'ip_address_deleted';
+
+    // Real Livebox sends Active as '1'/'0' strings in `changed` events and
+    // true/false booleans in `device_updated` events.
     final incomingActive = effectiveAttrs.containsKey('Active')
-        ? effectiveAttrs['Active'] == true
-        : (reason.contains('deleted') ? false : (existing?.active ?? true));
+        ? _parseBool(effectiveAttrs['Active'])
+        : (isDeviceDeleted ? false : (existing?.active ?? true));
+
     final incomingName = effectiveAttrs['Name']?.toString().trim();
-    final incomingIp = (effectiveAttrs['IPAddress'] ??
-            effectiveAttrs['Address'])
+    final rawIp = (effectiveAttrs['IPAddress'] ?? effectiveAttrs['Address'])
         ?.toString()
         .trim();
+    final isIpv4 = rawIp != null && AnomalyDetector.ipv4Regex.hasMatch(rawIp);
+    final isIpv6 = rawIp != null && rawIp.contains(':');
+    final incomingIpv4 = (!isIpDeleted && isIpv4) ? rawIp : null;
+    final incomingIpv6 = (!isIpDeleted && isIpv6) ? rawIp : null;
+
     final incomingRssi = (effectiveAttrs['SignalStrength'] as num?)?.toInt();
     final linkType = effectiveAttrs.containsKey('InterfaceType') ||
             effectiveAttrs.containsKey('InterfaceName') ||
@@ -764,10 +824,8 @@ class LiveboxMonitorService {
       deviceType: effectiveAttrs['DeviceType']?.toString() ??
           existing?.deviceType ??
           'Unknown',
-      ipAddress: (incomingIp != null && incomingIp.isNotEmpty)
-          ? incomingIp
-          : (existing?.ipAddress ?? ''),
-      ipv6Address: existing?.ipv6Address ?? '',
+      ipAddress: incomingIpv4 ?? (existing?.ipAddress ?? ''),
+      ipv6Address: incomingIpv6 ?? (existing?.ipv6Address ?? ''),
       active: incomingActive,
       linkType: linkType,
       interfaceName: intfLabel,
@@ -793,10 +851,12 @@ class LiveboxMonitorService {
     } else if (upsert.presenceChanged) {
       summary =
           upsert.device.active ? 'Connecté au réseau' : 'Déconnecté du réseau';
-    } else if (incomingIp != null &&
-        incomingIp.isNotEmpty &&
-        incomingIp != existing?.ipAddress) {
-      summary = 'Adresse IP attribuée : $incomingIp';
+    } else if (isIpDeleted && rawIp != null && rawIp.isNotEmpty) {
+      summary = 'Adresse IP retirée : $rawIp';
+    } else if (incomingIpv4 != null && incomingIpv4 != existing?.ipAddress) {
+      summary = 'Adresse IP attribuée : $incomingIpv4';
+    } else if (incomingIpv6 != null && incomingIpv6 != existing?.ipv6Address) {
+      summary = 'Adresse IPv6 attribuée : $incomingIpv6';
     } else if (incomingName != null &&
         incomingName.isNotEmpty &&
         incomingName != existing?.name) {
@@ -822,6 +882,117 @@ class LiveboxMonitorService {
     if (upsert.isNew && _initialSeedComplete) {
       await _handleNewDeviceDiscovered(upsert.device, event);
     }
+
+    // 4. Behavioral anomaly checks (presence flapping, dormant return, unusual hour, IPv4 churn, RSSI drop)
+    final detected = <DeviceAnomaly>[];
+    if (upsert.presenceChanged && !upsert.isNew) {
+      detected.addAll(
+        _anomalyDetector.evaluatePresenceChange(
+          db,
+          upsert.device,
+          isOnline: upsert.device.active,
+          previousLastSeenMs: previousLastSeenMs,
+          nowMs: nowMs,
+        ),
+      );
+    }
+    if (incomingIpv4 != null) {
+      final ipAnom = _anomalyDetector.evaluateIpv4Observed(
+        db,
+        upsert.device,
+        incomingIpv4,
+        nowMs: nowMs,
+      );
+      if (ipAnom != null) detected.add(ipAnom);
+    }
+    if (incomingRssi != null) {
+      final rssiAnom = _anomalyDetector.evaluateRssiObserved(
+        db,
+        upsert.device,
+        incomingRssi,
+        nowMs: nowMs,
+      );
+      if (rssiAnom != null) detected.add(rssiAnom);
+    }
+    if (detected.isNotEmpty) {
+      await _handleDetectedAnomalies(upsert.device, detected, nowMs: nowMs);
+    }
+  }
+
+  Future<void> _handleDetectedAnomalies(
+    ServerDevice device,
+    List<DeviceAnomaly> anomalies, {
+    int? nowMs,
+  }) async {
+    final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    for (final rawAnomaly in anomalies) {
+      var anomaly = rawAnomaly;
+
+      final ev = db.insertEvent(
+        deviceMac: device.mac,
+        deviceName: device.name,
+        reason: 'anomaly',
+        summary: '[${anomaly.severity.labelFr}] ${anomaly.title}',
+        rawJson: jsonEncode(anomaly.toJson()),
+        tsMs: ts,
+      );
+      _broadcast('event', ev.toJson());
+
+      if (_smtpConfig.enabled &&
+          _smtpConfig.host.trim().isNotEmpty &&
+          _anomalyDetector.canSendEmail(db, device.mac, anomaly.type, nowMs: ts)) {
+        try {
+          final sent = await emailNotifier.notifyAnomaly(
+            config: _smtpConfig,
+            device: device,
+            anomaly: anomaly,
+            cooldownMinutes: _anomalyDetector.config.emailCooldownMinutes,
+            dashboardUrl: dashboardUrl,
+          );
+          if (sent) {
+            _emailsSent++;
+            _lastEmailError = null;
+            db.markAnomalyEmailSent(anomaly.id);
+            _anomalyDetector.markEmailDispatched(device.mac, anomaly.type, ts);
+            anomaly = anomaly.copyWith(emailSent: true);
+            final mailEv = db.insertEvent(
+              deviceMac: device.mac,
+              deviceName: device.name,
+              reason: 'email_sent',
+              summary:
+                  'Alerte anomalie (${anomaly.type.labelFr}) envoyée à ${_smtpConfig.toAddresses}',
+              rawJson: jsonEncode({
+                'to': _smtpConfig.recipientList,
+                'mac': device.mac,
+                'anomalyId': anomaly.id,
+                'anomalyType': anomaly.type.name,
+              }),
+              tsMs: ts,
+            );
+            _broadcast('event', mailEv.toJson());
+          }
+        } catch (e) {
+          _emailsFailed++;
+          _lastEmailError = e.toString();
+          final errEv = db.insertEvent(
+            deviceMac: device.mac,
+            deviceName: device.name,
+            reason: 'email_error',
+            summary: 'Échec envoi email anomalie : $e',
+            rawJson: jsonEncode({
+              'error': e.toString(),
+              'mac': device.mac,
+              'anomalyId': anomaly.id,
+            }),
+            tsMs: ts,
+          );
+          _broadcast('event', errEv.toJson());
+        }
+      }
+
+      _broadcast('anomaly', anomaly.toJson());
+    }
+    _broadcast('overview', getOverview());
   }
 
   static String _fmtRate(double bytesPerSec) {
@@ -968,7 +1139,8 @@ class LiveboxMonitorService {
     final norm = mac.toUpperCase();
     final ts = tsMs ?? DateTime.now().millisecondsSinceEpoch;
     _lastWifiStatsMs[norm] = ts;
-    if (db.getDevice(norm) != null) {
+    final dev = db.getDevice(norm);
+    if (dev != null) {
       db.updateDeviceBandwidth(
         mac: norm,
         rxBytes: rxBytes,
@@ -983,6 +1155,16 @@ class LiveboxMonitorService {
         'txBytesPerSec': txBytesPerSec,
         'timestampMs': ts,
       });
+      final detected = _anomalyDetector.evaluateBandwidthSample(
+        db,
+        dev,
+        rxBps: rxBytesPerSec,
+        txBps: txBytesPerSec,
+        nowMs: ts,
+      );
+      if (detected.isNotEmpty) {
+        unawaited(_handleDetectedAnomalies(dev, detected, nowMs: ts));
+      }
     }
   }
 
@@ -1015,21 +1197,34 @@ class LiveboxMonitorService {
     final rxBps = dRx / dtSec;
     final txBps = dTx / dtSec;
 
-    if (persistToDb && db.getDevice(mac) != null) {
-      db.updateDeviceBandwidth(
-        mac: mac,
-        rxBytes: rxBytes,
-        txBytes: txBytes,
-        rxBytesPerSec: rxBps,
-        txBytesPerSec: txBps,
-        tsMs: tsMs,
-      );
-      _broadcast('bandwidth', {
-        'mac': mac,
-        'rxBytesPerSec': rxBps,
-        'txBytesPerSec': txBps,
-        'timestampMs': tsMs,
-      });
+    if (persistToDb) {
+      final dev = db.getDevice(mac);
+      if (dev != null) {
+        db.updateDeviceBandwidth(
+          mac: mac,
+          rxBytes: rxBytes,
+          txBytes: txBytes,
+          rxBytesPerSec: rxBps,
+          txBytesPerSec: txBps,
+          tsMs: tsMs,
+        );
+        _broadcast('bandwidth', {
+          'mac': mac,
+          'rxBytesPerSec': rxBps,
+          'txBytesPerSec': txBps,
+          'timestampMs': tsMs,
+        });
+        final detected = _anomalyDetector.evaluateBandwidthSample(
+          db,
+          dev,
+          rxBps: rxBps,
+          txBps: txBps,
+          nowMs: tsMs,
+        );
+        if (detected.isNotEmpty) {
+          unawaited(_handleDetectedAnomalies(dev, detected, nowMs: tsMs));
+        }
+      }
     }
     return (rxBps: rxBps, txBps: txBps);
   }
@@ -1061,7 +1256,7 @@ class LiveboxMonitorService {
         }
       } catch (_) {}
       if (prune) {
-        db.pruneOldHistory(retentionDays: 7);
+        db.pruneOldHistory(retentionDays: 14);
       }
     } finally {
       _topologyRefreshing = false;
@@ -1434,6 +1629,58 @@ class LiveboxMonitorService {
     return res.device;
   }
 
+  /// Simulates a realistic behavioral anomaly (e.g. suspicious upload spike on
+  /// an IoT sensor) to test SSE alerts, the Anomalies tab, and SMTP email cooldown.
+  Future<DeviceAnomaly> simulateAnomaly({String? mac}) async {
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final devices = db.listDevices();
+    ServerDevice? target;
+    if (mac != null && mac.isNotEmpty) {
+      target = db.getDevice(mac);
+    }
+    target ??= devices.firstWhere(
+      (d) => d.deviceType == 'IoT' || d.trust == DeviceTrust.unknown,
+      orElse: () => devices.isNotEmpty
+          ? devices.first
+          : ServerDevice(
+              mac: '48:E1:E9:77:88:07',
+              name: 'ESP32-Capteur-Jardin',
+              vendor: 'Espressif',
+              deviceType: 'IoT',
+              ipAddress: '192.168.1.77',
+              active: true,
+              linkType: 'wifi24',
+              interfaceName: 'Wi-Fi 2.4 GHz',
+              trust: DeviceTrust.unknown,
+              firstSeenMs: nowMs - 86400000 * 5,
+              lastSeenMs: nowMs,
+              lastChangedMs: nowMs,
+            ),
+    );
+
+    final anomaly = db.insertAnomaly(
+      deviceMac: target.mac,
+      deviceName: target.name,
+      type: AnomalyType.uploadSpike,
+      severity: AnomalySeverity.critical,
+      title: 'Pic d\'upload inhabituel sur ${target.name}',
+      description:
+          '${target.name} émet actuellement 6.40 Mo/s (51.20 Mbps), soit 42.0× son niveau habituel (P95 : 152.0 Ko/s). [Simulation]',
+      metrics: const {
+        'Débit observé': '6.40 Mo/s (51.20 Mbps)',
+        'Médiane habituelle (7j)': '12.4 Ko/s',
+        '95e percentile (7j)': '152.0 Ko/s',
+        'Seuil d\'alerte': '532.0 Ko/s',
+        'Facteur vs P95': '42.0×',
+        'Simulation': true,
+      },
+      tsMs: nowMs,
+    );
+
+    await _handleDetectedAnomalies(target, [anomaly], nowMs: nowMs);
+    return db.listAnomalies(limit: 1, mac: target.mac).first;
+  }
+
   // ---------------------------------------------------------------------------
   // PUBLIC QUERY & CONFIG METHODS FOR HTTP ROUTES
   // ---------------------------------------------------------------------------
@@ -1467,6 +1714,7 @@ class LiveboxMonitorService {
         activeWithIp.fold<double>(0, (sum, d) => sum + d.rxBytesPerSec);
     final totalTxBps =
         activeWithIp.fold<double>(0, (sum, d) => sum + d.txBytesPerSec);
+    final unackedAnomalies = db.countUnacknowledgedAnomalies();
 
     return {
       ..._statusPayload(),
@@ -1480,6 +1728,7 @@ class LiveboxMonitorService {
         'ethActive': activeWithIp.where((d) => !d.isWifi).length,
         'totalRxBytesPerSec': totalRxBps,
         'totalTxBytesPerSec': totalTxBps,
+        'unacknowledgedAnomalies': unackedAnomalies,
       },
     };
   }
@@ -1660,6 +1909,49 @@ class LiveboxMonitorService {
 
   List<Map<String, dynamic>> listEventsJson({int limit = 150, String? mac}) =>
       db.listEvents(limit: limit, mac: mac).map((e) => e.toJson()).toList();
+
+  Map<String, dynamic> listAnomaliesJson({
+    int limit = 100,
+    String? mac,
+    bool unacknowledgedOnly = false,
+  }) =>
+      {
+        'anomalies': db
+            .listAnomalies(
+              limit: limit,
+              mac: mac,
+              unacknowledgedOnly: unacknowledgedOnly,
+            )
+            .map((a) => a.toJson())
+            .toList(),
+        'unacknowledgedCount': db.countUnacknowledgedAnomalies(),
+        'config': _anomalyDetector.config.toJson(),
+      };
+
+  bool acknowledgeAnomaly(int id) {
+    final ok = db.acknowledgeAnomaly(id);
+    if (ok) {
+      _broadcast('overview', getOverview());
+    }
+    return ok;
+  }
+
+  int acknowledgeAllAnomalies() {
+    final count = db.acknowledgeAllAnomalies();
+    if (count > 0) {
+      _broadcast('overview', getOverview());
+    }
+    return count;
+  }
+
+  Map<String, dynamic> updateAnomalyConfig(AnomalyConfig config) {
+    _anomalyDetector.updateConfig(config);
+    _liveDb.saveAnomalyConfig(config);
+    return {
+      'saved': true,
+      'config': config.toJson(),
+    };
+  }
 
   Future<Map<String, dynamic>> updateLiveboxConfig({
     required String url,

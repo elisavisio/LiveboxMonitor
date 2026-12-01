@@ -302,3 +302,216 @@ class SmtpConfig {
         toAddresses: json['toAddresses']?.toString() ?? '',
       );
 }
+
+enum AnomalyType {
+  uploadSpike,
+  downloadSpike,
+  unusualHourActivity,
+  connectionFlapping,
+  ipv4Churn,
+  packetErrors,
+  signalDegradation,
+  dormantDeviceReturn;
+
+  String get labelFr {
+    switch (this) {
+      case AnomalyType.uploadSpike:
+        return 'Pic d\'upload anormal';
+      case AnomalyType.downloadSpike:
+        return 'Pic de download anormal';
+      case AnomalyType.unusualHourActivity:
+        return 'Activité à heure inhabituelle';
+      case AnomalyType.connectionFlapping:
+        return 'Déconnexions en boucle (flapping)';
+      case AnomalyType.ipv4Churn:
+        return 'Changements d\'IPv4 répétés';
+      case AnomalyType.packetErrors:
+        return 'Rafale d\'erreurs paquets';
+      case AnomalyType.signalDegradation:
+        return 'Chute brutale du signal Wi-Fi';
+      case AnomalyType.dormantDeviceReturn:
+        return 'Réapparition d\'appareil dormant';
+    }
+  }
+
+  static AnomalyType fromString(String? raw) {
+    for (final v in AnomalyType.values) {
+      if (v.name == raw) return v;
+    }
+    return AnomalyType.uploadSpike;
+  }
+}
+
+enum AnomalySeverity {
+  info,
+  warning,
+  critical;
+
+  String get labelFr {
+    switch (this) {
+      case AnomalySeverity.info:
+        return 'INFO';
+      case AnomalySeverity.warning:
+        return 'AVERTISSEMENT';
+      case AnomalySeverity.critical:
+        return 'CRITIQUE';
+    }
+  }
+
+  static AnomalySeverity fromString(String? raw) {
+    for (final v in AnomalySeverity.values) {
+      if (v.name == raw) return v;
+    }
+    return AnomalySeverity.warning;
+  }
+}
+
+class DeviceAnomaly {
+  final int id;
+  final int timestampMs;
+  final String deviceMac;
+  final String deviceName;
+  final AnomalyType type;
+  final AnomalySeverity severity;
+  final String title;
+  final String description;
+  final Map<String, dynamic> metrics;
+  final bool emailSent;
+  final bool acknowledged;
+
+  const DeviceAnomaly({
+    required this.id,
+    required this.timestampMs,
+    required this.deviceMac,
+    required this.deviceName,
+    required this.type,
+    required this.severity,
+    required this.title,
+    required this.description,
+    this.metrics = const {},
+    this.emailSent = false,
+    this.acknowledged = false,
+  });
+
+  DeviceAnomaly copyWith({
+    bool? emailSent,
+    bool? acknowledged,
+  }) =>
+      DeviceAnomaly(
+        id: id,
+        timestampMs: timestampMs,
+        deviceMac: deviceMac,
+        deviceName: deviceName,
+        type: type,
+        severity: severity,
+        title: title,
+        description: description,
+        metrics: metrics,
+        emailSent: emailSent ?? this.emailSent,
+        acknowledged: acknowledged ?? this.acknowledged,
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'timestampMs': timestampMs,
+        'deviceMac': deviceMac,
+        'deviceName': deviceName,
+        'type': type.name,
+        'typeLabel': type.labelFr,
+        'severity': severity.name,
+        'severityLabel': severity.labelFr,
+        'title': title,
+        'description': description,
+        'metrics': metrics,
+        'emailSent': emailSent,
+        'acknowledged': acknowledged,
+      };
+}
+
+class AnomalyConfig {
+  final bool enabled;
+  final bool emailEnabled;
+  final int emailCooldownMinutes; // Default: 120 (2h)
+  final int learningHours;
+  final String sensitivity; // low | medium | high
+  final double minUploadBytesPerSec;
+  final double minDownloadBytesPerSec;
+  final int flappingWindowMinutes;
+  final int flappingMinTransitions;
+  final int microCutDebounceSeconds;
+  final int dormantDays;
+  final List<String> excludedMacs;
+
+  const AnomalyConfig({
+    this.enabled = true,
+    this.emailEnabled = true,
+    this.emailCooldownMinutes = 120,
+    this.learningHours = 24,
+    this.sensitivity = 'medium',
+    this.minUploadBytesPerSec = 512 * 1024, // 512 Ko/s (~4 Mbps)
+    this.minDownloadBytesPerSec = 2 * 1024 * 1024, // 2 Mo/s (~16 Mbps)
+    this.flappingWindowMinutes = 30,
+    this.flappingMinTransitions = 8,
+    this.microCutDebounceSeconds = 20,
+    this.dormantDays = 14,
+    this.excludedMacs = const [],
+  });
+
+  Set<String> get normalizedExcludedMacs =>
+      excludedMacs.map((m) => m.trim().toUpperCase()).where((m) => m.isNotEmpty).toSet();
+
+  Map<String, dynamic> toJson() => {
+        'enabled': enabled,
+        'emailEnabled': emailEnabled,
+        'emailCooldownMinutes': emailCooldownMinutes,
+        'learningHours': learningHours,
+        'sensitivity': sensitivity,
+        'minUploadBytesPerSec': minUploadBytesPerSec,
+        'minDownloadBytesPerSec': minDownloadBytesPerSec,
+        'flappingWindowMinutes': flappingWindowMinutes,
+        'flappingMinTransitions': flappingMinTransitions,
+        'microCutDebounceSeconds': microCutDebounceSeconds,
+        'dormantDays': dormantDays,
+        'excludedMacs': excludedMacs,
+      };
+
+  factory AnomalyConfig.fromJson(Map<String, dynamic> json) {
+    final sens = json['sensitivity']?.toString().toLowerCase();
+    final validSens = (sens == 'low' || sens == 'medium' || sens == 'high') ? sens! : 'medium';
+    final rawExcluded = json['excludedMacs'];
+    final excluded = <String>[];
+    if (rawExcluded is List) {
+      for (final item in rawExcluded) {
+        final s = item.toString().trim().toUpperCase();
+        if (s.isNotEmpty) excluded.add(s);
+      }
+    } else if (rawExcluded is String) {
+      for (final part in rawExcluded.split(RegExp(r'[,;\s\n]+'))) {
+        final s = part.trim().toUpperCase();
+        if (s.isNotEmpty) excluded.add(s);
+      }
+    }
+    return AnomalyConfig(
+      enabled: json['enabled'] != false,
+      emailEnabled: json['emailEnabled'] != false,
+      emailCooldownMinutes:
+          ((json['emailCooldownMinutes'] as num?)?.toInt() ?? 120).clamp(1, 10080),
+      learningHours: ((json['learningHours'] as num?)?.toInt() ?? 24).clamp(0, 168),
+      sensitivity: validSens,
+      minUploadBytesPerSec:
+          ((json['minUploadBytesPerSec'] as num?)?.toDouble() ?? 512 * 1024)
+              .clamp(1024, 1e9),
+      minDownloadBytesPerSec:
+          ((json['minDownloadBytesPerSec'] as num?)?.toDouble() ?? 2 * 1024 * 1024)
+              .clamp(1024, 1e9),
+      flappingWindowMinutes:
+          ((json['flappingWindowMinutes'] as num?)?.toInt() ?? 30).clamp(5, 180),
+      flappingMinTransitions:
+          ((json['flappingMinTransitions'] as num?)?.toInt() ?? 8).clamp(3, 50),
+      microCutDebounceSeconds:
+          ((json['microCutDebounceSeconds'] as num?)?.toInt() ?? 20).clamp(0, 300),
+      dormantDays: ((json['dormantDays'] as num?)?.toInt() ?? 14).clamp(1, 365),
+      excludedMacs: excluded,
+    );
+  }
+}

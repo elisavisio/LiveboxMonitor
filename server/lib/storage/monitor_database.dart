@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:ffi';
 import 'dart:io';
 
@@ -8,7 +9,8 @@ import 'package:sqlite3/sqlite3.dart';
 import '../models/server_models.dart';
 
 /// Persistent, lightweight SQLite storage for Livebox devices, known/unknown
-/// tags, presence history, per-device bandwidth time-series, and event log.
+/// tags, presence history, per-device bandwidth time-series, event log,
+/// and behavioral anomaly alerts.
 class MonitorDatabase {
   final Database _db;
   static bool _loaderConfigured = false;
@@ -112,6 +114,30 @@ class MonitorDatabase {
         raw_json TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_events_reason_ts ON events(reason, ts_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS anomalies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms INTEGER NOT NULL,
+        mac TEXT NOT NULL,
+        device_name TEXT NOT NULL,
+        type TEXT NOT NULL,
+        severity TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL,
+        metrics_json TEXT NOT NULL DEFAULT '{}',
+        email_sent INTEGER NOT NULL DEFAULT 0,
+        acknowledged INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE INDEX IF NOT EXISTS idx_anomalies_ts
+        ON anomalies(ts_ms DESC);
+      CREATE INDEX IF NOT EXISTS idx_anomalies_mac_type_ts
+        ON anomalies(mac, type, ts_ms DESC);
+
+      CREATE TABLE IF NOT EXISTS kv_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
     ''');
   }
 
@@ -562,14 +588,304 @@ class MonitorDatabase {
         .toList();
   }
 
-  /// Keeps SQLite compact by pruning samples older than [retentionDays].
-  void pruneOldHistory({int retentionDays = 7}) {
-    final cutoff = DateTime.now()
-        .subtract(Duration(days: retentionDays))
-        .millisecondsSinceEpoch;
-    _db.execute('DELETE FROM bandwidth_samples WHERE ts_ms < ?', [cutoff]);
+  // ---------------------------------------------------------------------------
+  // BASELINE QUERIES & ANOMALY STORAGE
+  // ---------------------------------------------------------------------------
+
+  /// Returns raw bandwidth samples in `[sinceMs, untilMs]` for statistical baseline
+  /// analysis (e.g. median / p95 / MAD).
+  List<({int tsMs, double rxBps, double txBps})> getRawBandwidthWindow(
+    String mac, {
+    required int sinceMs,
+    required int untilMs,
+  }) {
+    final norm = mac.toUpperCase();
+    final rows = _db.select(
+      '''
+      SELECT ts_ms, rx_bps, tx_bps
+      FROM bandwidth_samples
+      WHERE mac = ? AND ts_ms >= ? AND ts_ms <= ?
+      ORDER BY ts_ms ASC
+      ''',
+      [norm, sinceMs, untilMs],
+    );
+    return rows
+        .map((r) => (
+              tsMs: r['ts_ms'] as int,
+              rxBps: (r['rx_bps'] as num).toDouble(),
+              txBps: (r['tx_bps'] as num).toDouble(),
+            ))
+        .toList();
+  }
+
+  /// Returns ordered presence transitions in `[sinceMs, untilMs]`.
+  List<({int tsMs, bool online})> getPresenceTransitions(
+    String mac, {
+    required int sinceMs,
+    required int untilMs,
+  }) {
+    final norm = mac.toUpperCase();
+    final rows = _db.select(
+      '''
+      SELECT ts_ms, online
+      FROM presence_history
+      WHERE mac = ? AND ts_ms >= ? AND ts_ms <= ?
+      ORDER BY ts_ms ASC
+      ''',
+      [norm, sinceMs, untilMs],
+    );
+    return rows
+        .map((r) => (
+              tsMs: r['ts_ms'] as int,
+              online: (r['online'] as int) == 1,
+            ))
+        .toList();
+  }
+
+  /// Returns the latest known presence state strictly before [beforeMs], or null.
+  bool? getPriorPresenceState(String mac, {required int beforeMs}) {
+    final norm = mac.toUpperCase();
+    final rows = _db.select(
+      '''
+      SELECT online FROM presence_history
+      WHERE mac = ? AND ts_ms < ?
+      ORDER BY ts_ms DESC LIMIT 1
+      ''',
+      [norm, beforeMs],
+    );
+    if (rows.isEmpty) return null;
+    return (rows.first['online'] as int) == 1;
+  }
+
+  DeviceAnomaly _rowToAnomaly(Row r) {
+    Map<String, dynamic> metrics = const {};
+    try {
+      final decoded = jsonDecode((r['metrics_json'] as String?) ?? '{}');
+      if (decoded is Map) {
+        metrics = Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return DeviceAnomaly(
+      id: r['id'] as int,
+      timestampMs: r['ts_ms'] as int,
+      deviceMac: r['mac'] as String,
+      deviceName: r['device_name'] as String,
+      type: AnomalyType.fromString(r['type'] as String?),
+      severity: AnomalySeverity.fromString(r['severity'] as String?),
+      title: r['title'] as String,
+      description: r['description'] as String,
+      metrics: metrics,
+      emailSent: (r['email_sent'] as int? ?? 0) == 1,
+      acknowledged: (r['acknowledged'] as int? ?? 0) == 1,
+    );
+  }
+
+  DeviceAnomaly insertAnomaly({
+    required String deviceMac,
+    required String deviceName,
+    required AnomalyType type,
+    required AnomalySeverity severity,
+    required String title,
+    required String description,
+    Map<String, dynamic> metrics = const {},
+    bool emailSent = false,
+    int? tsMs,
+  }) {
+    final ts = tsMs ?? DateTime.now().millisecondsSinceEpoch;
+    final norm = deviceMac.toUpperCase();
     _db.execute(
-      'DELETE FROM events WHERE id NOT IN (SELECT id FROM events ORDER BY ts_ms DESC LIMIT 5000)',
+      '''
+      INSERT INTO anomalies (
+        ts_ms, mac, device_name, type, severity, title, description, metrics_json, email_sent, acknowledged
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+      ''',
+      [
+        ts,
+        norm,
+        deviceName,
+        type.name,
+        severity.name,
+        title,
+        description,
+        jsonEncode(metrics),
+        emailSent ? 1 : 0,
+      ],
+    );
+    final id = _db.lastInsertRowId;
+    return DeviceAnomaly(
+      id: id,
+      timestampMs: ts,
+      deviceMac: norm,
+      deviceName: deviceName,
+      type: type,
+      severity: severity,
+      title: title,
+      description: description,
+      metrics: metrics,
+      emailSent: emailSent,
+      acknowledged: false,
+    );
+  }
+
+  void markAnomalyEmailSent(int id) {
+    _db.execute('UPDATE anomalies SET email_sent = 1 WHERE id = ?', [id]);
+  }
+
+  List<DeviceAnomaly> listAnomalies({
+    int limit = 100,
+    String? mac,
+    bool unacknowledgedOnly = false,
+  }) {
+    final where = <String>[];
+    final args = <Object?>[];
+    if (mac != null && mac.isNotEmpty) {
+      where.add('mac = ?');
+      args.add(mac.toUpperCase());
+    }
+    if (unacknowledgedOnly) {
+      where.add('acknowledged = 0');
+    }
+    final whereSql = where.isEmpty ? '' : 'WHERE ${where.join(' AND ')}';
+    args.add(limit);
+    final rows = _db.select(
+      'SELECT * FROM anomalies $whereSql ORDER BY ts_ms DESC LIMIT ?',
+      args,
+    );
+    return rows.map(_rowToAnomaly).toList();
+  }
+
+  int countUnacknowledgedAnomalies() {
+    final rows = _db.select(
+      'SELECT COUNT(*) AS cnt FROM anomalies WHERE acknowledged = 0',
+    );
+    return rows.isEmpty ? 0 : (rows.first['cnt'] as int);
+  }
+
+  bool acknowledgeAnomaly(int id) {
+    _db.execute('UPDATE anomalies SET acknowledged = 1 WHERE id = ?', [id]);
+    return _db.updatedRows > 0;
+  }
+
+  int acknowledgeAllAnomalies() {
+    _db.execute('UPDATE anomalies SET acknowledged = 1 WHERE acknowledged = 0');
+    return _db.updatedRows;
+  }
+
+  /// Timestamp (ms) of the last anomaly of [type] recorded for [mac].
+  int? getLastAnomalyMs(String mac, AnomalyType type) {
+    final rows = _db.select(
+      '''
+      SELECT ts_ms FROM anomalies
+      WHERE mac = ? AND type = ?
+      ORDER BY ts_ms DESC LIMIT 1
+      ''',
+      [mac.toUpperCase(), type.name],
+    );
+    return rows.isEmpty ? null : (rows.first['ts_ms'] as int);
+  }
+
+  /// Timestamp (ms) of the last anomaly email actually sent for `(mac, type)`.
+  /// Used to enforce the persistent email cooldown (default 2h) across restarts.
+  int? getLastAnomalyEmailMs(String mac, AnomalyType type) {
+    final rows = _db.select(
+      '''
+      SELECT ts_ms FROM anomalies
+      WHERE mac = ? AND type = ? AND email_sent = 1
+      ORDER BY ts_ms DESC LIMIT 1
+      ''',
+      [mac.toUpperCase(), type.name],
+    );
+    return rows.isEmpty ? null : (rows.first['ts_ms'] as int);
+  }
+
+  AnomalyConfig loadAnomalyConfig() {
+    final rows = _db.select(
+      'SELECT value FROM kv_settings WHERE key = ?',
+      ['anomaly_config'],
+    );
+    if (rows.isEmpty) return const AnomalyConfig();
+    try {
+      final decoded = jsonDecode(rows.first['value'] as String);
+      if (decoded is Map<String, dynamic>) {
+        return AnomalyConfig.fromJson(decoded);
+      }
+      if (decoded is Map) {
+        return AnomalyConfig.fromJson(Map<String, dynamic>.from(decoded));
+      }
+    } catch (_) {}
+    return const AnomalyConfig();
+  }
+
+  void saveAnomalyConfig(AnomalyConfig config) {
+    _db.execute(
+      '''
+      INSERT INTO kv_settings (key, value) VALUES (?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      ''',
+      ['anomaly_config', jsonEncode(config.toJson())],
+    );
+  }
+
+  /// Keeps SQLite compact using differential retention:
+  /// - `bandwidth_samples`: [retentionDays] (default 14 days for robust baselines)
+  /// - Verbose telemetry events (`Statistics`, `HomeLan`): last 2 000 rows / 48h
+  /// - Meaningful lifecycle/security events: 30 days (capped at 20 000 rows)
+  /// - `presence_history` & `anomalies`: 90 days
+  void pruneOldHistory({
+    int retentionDays = 14,
+    int? nowMs,
+  }) {
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    final bwCutoff = now - Duration(days: retentionDays).inMilliseconds;
+    final telemetryCutoff = now - const Duration(hours: 48).inMilliseconds;
+    final eventCutoff = now - const Duration(days: 30).inMilliseconds;
+    final longCutoff = now - const Duration(days: 90).inMilliseconds;
+
+    _db.execute('DELETE FROM bandwidth_samples WHERE ts_ms < ?', [bwCutoff]);
+
+    // Verbose telemetry events (Statistics / HomeLan) are capped aggressively so
+    // they do not evict meaningful device state/security events.
+    _db.execute(
+      '''
+      DELETE FROM events
+      WHERE reason IN ('Statistics', 'HomeLan')
+        AND (
+          ts_ms < ?
+          OR id NOT IN (
+            SELECT id FROM events
+            WHERE reason IN ('Statistics', 'HomeLan')
+            ORDER BY ts_ms DESC LIMIT 2000
+          )
+        )
+      ''',
+      [telemetryCutoff],
+    );
+
+    // Meaningful events kept for 30 days (up to 20 000 rows).
+    _db.execute(
+      '''
+      DELETE FROM events
+      WHERE reason NOT IN ('Statistics', 'HomeLan')
+        AND (
+          ts_ms < ?
+          OR id NOT IN (
+            SELECT id FROM events
+            WHERE reason NOT IN ('Statistics', 'HomeLan')
+            ORDER BY ts_ms DESC LIMIT 20000
+          )
+        )
+      ''',
+      [eventCutoff],
+    );
+
+    _db.execute('DELETE FROM presence_history WHERE ts_ms < ?', [longCutoff]);
+    _db.execute(
+      '''
+      DELETE FROM anomalies
+      WHERE ts_ms < ?
+         OR id NOT IN (SELECT id FROM anomalies ORDER BY ts_ms DESC LIMIT 5000)
+      ''',
+      [longCutoff],
     );
   }
 
@@ -584,6 +900,7 @@ class MonitorDatabase {
       _db.execute('DELETE FROM presence_history WHERE mac = ?', [mac]);
       _db.execute('DELETE FROM bandwidth_samples WHERE mac = ?', [mac]);
       _db.execute('DELETE FROM events WHERE mac = ?', [mac]);
+      _db.execute('DELETE FROM anomalies WHERE mac = ?', [mac]);
       if (existed) removed++;
     }
     if (simulatedPrefix != null && simulatedPrefix.isNotEmpty) {
@@ -597,6 +914,7 @@ class MonitorDatabase {
       _db.execute('DELETE FROM presence_history WHERE mac LIKE ?', [pattern]);
       _db.execute('DELETE FROM bandwidth_samples WHERE mac LIKE ?', [pattern]);
       _db.execute('DELETE FROM events WHERE mac LIKE ?', [pattern]);
+      _db.execute('DELETE FROM anomalies WHERE mac LIKE ?', [pattern]);
     }
     return removed;
   }

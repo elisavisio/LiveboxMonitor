@@ -20,7 +20,7 @@
       <div>
         <div class="brand-title">
           Livebox Monitor <span class="muted">Server</span>
-          <span id="app-version" class="version-badge mono">v1.1.6</span>
+          <span id="app-version" class="version-badge mono">v1.2.0</span>
         </div>
         <div id="header-subtitle" class="brand-sub">Connexion en cours...</div>
       </div>
@@ -36,6 +36,9 @@
       <button id="btn-sim-device" class="btn btn-accent btn-sm hidden" title="Simuler l'arrivée d'un nouvel appareil inconnu pour tester les alertes SSE et email">
         + Simuler nouvel appareil
       </button>
+      <button id="btn-sim-anomaly" class="btn btn-ghost btn-sm hidden" title="Simuler une anomalie comportementale (pic d'upload) pour tester la détection et l'alerte email">
+        🛡️ Simuler anomalie
+      </button>
       <button id="btn-theme" class="btn btn-ghost btn-sm" title="Changer de thème">☀️ Clair</button>
     </div>
   </header>
@@ -44,6 +47,7 @@
     <button class="tab active" data-tab="topology" role="tab">🗺️ Carte &amp; Topologie</button>
     <button class="tab" data-tab="devices" role="tab">💻 Équipements <span id="tab-unknown-badge" class="badge-count hidden">0</span></button>
     <button class="tab" data-tab="graphs" role="tab">📈 Présence &amp; Bande passante</button>
+    <button class="tab" data-tab="anomalies" role="tab">🛡️ Anomalies <span id="tab-anomalies-badge" class="badge-count badge-count-red hidden">0</span></button>
     <button class="tab" data-tab="events" role="tab">⚡ Événements temps réel</button>
     <button class="tab" data-tab="config" role="tab">🔐 Configuration</button>
   </nav>
@@ -208,7 +212,43 @@
       </div>
     </section>
 
-    <!-- TAB 4: LIVE EVENTS -->
+    <!-- TAB 4: ANOMALIES -->
+    <section id="tab-anomalies" class="tab-panel">
+      <div class="card">
+        <div class="toolbar">
+          <div>
+            <h2>Détection d'anomalies comportementales</h2>
+            <p class="muted-sm">Pics d'upload/download vs baseline 7j, activité nocturne inhabituelle, flapping (micro-coupures Wi-Fi filtrées), churn IPv4, erreurs paquets &amp; chute RSSI</p>
+          </div>
+          <div class="toolbar-right">
+            <div class="filter-chips" id="anomaly-filters">
+              <button class="chip active" data-filter="unacked">Non acquittées</button>
+              <button class="chip" data-filter="all">Toutes</button>
+            </div>
+            <input type="search" id="anomaly-search" class="input" placeholder="Filtrer par MAC, nom, type..." />
+            <button id="btn-ack-all-anomalies" class="btn btn-ghost btn-sm">✓ Tout acquitter</button>
+            <button id="btn-refresh-anomalies" class="btn btn-ghost btn-sm">↻ Recharger</button>
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Date / Heure</th>
+                <th>Sévérité</th>
+                <th>Équipement</th>
+                <th>Anomalie &amp; Indicateurs</th>
+                <th>Email</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="anomalies-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: LIVE EVENTS -->
     <section id="tab-events" class="tab-panel">
       <div class="card">
         <div class="toolbar">
@@ -336,6 +376,75 @@
               <button type="submit" class="btn btn-accent">Enregistrer SMTP</button>
               <button type="button" id="btn-smtp-test" class="btn btn-ghost">✉️ Envoyer un email de test</button>
               <span id="cfg-smtp-msg" class="form-msg"></span>
+            </div>
+          </form>
+        </div>
+
+        <div class="card config-span-full">
+          <div class="card-header">
+            <div>
+              <h2>Moteur de détection d'anomalies</h2>
+              <p class="muted-sm">Analyse en temps réel l'historique SQLite (débits 14j, présence 90j, événements) et envoie une alerte SMTP en cas de comportement anormal</p>
+            </div>
+            <span class="pill pill-cyan">🛡️ Baseline auto-apprenante</span>
+          </div>
+
+          <form id="anomaly-form" class="form-stack">
+            <div class="checkbox-group">
+              <label class="checkbox-row">
+                <input id="cfg-anom-enabled" type="checkbox" checked />
+                <span>Activer le moteur de détection d'anomalies comportementales</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="cfg-anom-email" type="checkbox" checked />
+                <span>Envoyer un email SMTP lors d'une anomalie détectée (si SMTP est activé)</span>
+              </label>
+            </div>
+            <div class="form-two">
+              <div class="form-row">
+                <label for="cfg-anom-cooldown">Cooldown entre 2 emails par (appareil, anomalie) — minutes</label>
+                <input id="cfg-anom-cooldown" type="number" min="1" max="10080" class="input" value="120" />
+                <small class="muted-sm">120 min = 2 heures (évite le spam si un pic dure)</small>
+              </div>
+              <div class="form-row">
+                <label for="cfg-anom-sensitivity">Sensibilité de détection</label>
+                <select id="cfg-anom-sensitivity" class="input select">
+                  <option value="low">Faible (alertes très strictes)</option>
+                  <option value="medium" selected>Moyenne (recommandé)</option>
+                  <option value="high">Élevée (plus réactif)</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-two">
+              <div class="form-row">
+                <label for="cfg-anom-learning">Période d'apprentissage baseline (heures)</label>
+                <input id="cfg-anom-learning" type="number" min="0" max="168" class="input" value="24" />
+                <small class="muted-sm">Historique minimum par appareil avant d'alerter sur un écart de débit</small>
+              </div>
+              <div class="form-row">
+                <label for="cfg-anom-debounce">Filtre micro-coupures Wi-Fi (secondes)</label>
+                <input id="cfg-anom-debounce" type="number" min="0" max="300" class="input" value="20" />
+                <small class="muted-sm">Ignore les micro-veilles Wi-Fi (&lt; 20 s) avant de compter le flapping</small>
+              </div>
+            </div>
+            <div class="form-two">
+              <div class="form-row">
+                <label for="cfg-anom-flapping">Seuil flapping (transitions réelles / 30 min)</label>
+                <input id="cfg-anom-flapping" type="number" min="3" max="50" class="input" value="8" />
+              </div>
+              <div class="form-row">
+                <label for="cfg-anom-dormant">Seuil appareil dormant (jours d'absence)</label>
+                <input id="cfg-anom-dormant" type="number" min="1" max="365" class="input" value="14" />
+              </div>
+            </div>
+            <div class="form-row">
+              <label for="cfg-anom-excluded">Adresses MAC exclues de la détection (optionnel, séparées par virgule)</label>
+              <input id="cfg-anom-excluded" type="text" class="input mono" placeholder="00:11:32:BB:22:02, AA:BB:CC:10:00:01" />
+            </div>
+            <div class="form-actions">
+              <button type="submit" class="btn btn-accent">Enregistrer la détection</button>
+              <button type="button" id="btn-test-anomaly" class="btn btn-ghost">🧪 Tester une alerte anomalie</button>
+              <span id="cfg-anom-msg" class="form-msg"></span>
             </div>
           </form>
         </div>

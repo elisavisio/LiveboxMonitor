@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:livebox_client/livebox_client.dart';
 import 'package:livebox_monitor_server/models/server_models.dart';
+import 'package:livebox_monitor_server/services/anomaly_detector.dart';
 import 'package:livebox_monitor_server/services/email_notifier.dart';
 import 'package:livebox_monitor_server/services/livebox_monitor_service.dart';
 import 'package:livebox_monitor_server/storage/monitor_database.dart';
@@ -983,6 +984,591 @@ void main() {
         service.listEventsJson().any((e) => e['reason'] == 'HomeLan'),
         isTrue,
       );
+    });
+  });
+
+  group('AnomalyDetector & real Livebox S event calibration', () {
+    late Directory tmpDir;
+
+    setUp(() {
+      tmpDir = Directory.systemTemp.createTempSync('lbm_anomaly_test_');
+    });
+
+    tearDown(() {
+      if (tmpDir.existsSync()) tmpDir.deleteSync(recursive: true);
+    });
+
+    Future<({LiveboxMonitorService service, List<Message> sentEmails})>
+        createConfiguredService({
+      AnomalyConfig anomalyConfig = const AnomalyConfig(),
+    }) async {
+      final sentEmails = <Message>[];
+      final notifier = EmailNotifier(
+        sender: (Message message, SmtpServer server) async {
+          sentEmails.add(message);
+        },
+      );
+      final vault = SecretVault(dataDir: tmpDir.path, explicitKey: 'anom-key');
+      await vault.initialize();
+      await vault.saveLiveboxCredentials(
+        const LiveboxCredentials(
+          url: 'http://livebox.home/',
+          username: 'admin',
+          password: '',
+          demoMode: false,
+        ),
+      );
+      await vault.saveSmtpConfig(
+        const SmtpConfig(
+          enabled: true,
+          host: 'smtp.local',
+          port: 1025,
+          allowInsecure: true,
+          fromAddress: 'alerts@home.local',
+          toAddresses: 'owner@home.local',
+        ),
+      );
+      final db = MonitorDatabase.openInMemory();
+      db.saveAnomalyConfig(anomalyConfig);
+
+      final service = LiveboxMonitorService(
+        db: db,
+        vault: vault,
+        emailNotifier: notifier,
+      );
+      await service.start();
+      return (service: service, sentEmails: sentEmails);
+    }
+
+    test('parses real Livebox S Active "1"/"0", IPv6 ip_address_deleted & filters HomeLan.Device noise',
+        () async {
+      final ctx = await createConfiguredService();
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      const mac = 'EE:C3:E5:E1:31:80';
+      const t0 = 1796137000000;
+
+      // Seed device with IPv4
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: mac,
+          name: 'iPad-air-de-michael',
+          vendor: 'Apple',
+          deviceType: 'Tablet',
+          ipAddress: '192.168.1.66',
+          active: true,
+          linkType: 'wifi5',
+          interfaceName: 'Wi-Fi 5 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: t0 - 86400000 * 5,
+          lastSeenMs: t0 - 1000,
+          lastChangedMs: t0 - 1000,
+        ),
+        nowMs: t0 - 1000,
+      );
+
+      // 1. Real Livebox S ip_address_deleted for IPv6 MUST NOT mark device offline or overwrite IPv4
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$mac',
+          'object': {
+            'reason': 'ip_address_deleted',
+            'attributes': {
+              mac: {
+                'Address': '2a01:cb08:8d0e:f800:85e:aabd:c71a:9c30',
+                'Status': 'reachable',
+                'Scope': 'global',
+                'Family': 'ipv6',
+              },
+            },
+          },
+        },
+      }, nowMsOverride: t0);
+
+      var dev = svc.db.getDevice(mac)!;
+      expect(dev.active, isTrue);
+      expect(dev.ipAddress, equals('192.168.1.66'));
+
+      // 2. Real Livebox S Active: '0' -> '1' string parsing
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$mac',
+          'object': {
+            'reason': 'changed',
+            'attributes': {'Active': '0'},
+          },
+        },
+      }, nowMsOverride: t0 + 1000);
+      expect(svc.db.getDevice(mac)!.active, isFalse);
+
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$mac',
+          'object': {
+            'reason': 'changed',
+            'attributes': {'Active': '1'},
+          },
+        },
+      }, nowMsOverride: t0 + 2000);
+      expect(svc.db.getDevice(mac)!.active, isTrue);
+
+      // 3. IPv6 address added must go into ipv6Address, leaving IPv4 intact
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$mac',
+          'object': {
+            'reason': 'ip_address_added',
+            'attributes': {
+              mac: {
+                'Address': '2a01:cb08:8d0e:f800:cdca:443c:ca65:5944',
+                'Family': 'ipv6',
+              },
+            },
+          },
+        },
+      }, nowMsOverride: t0 + 3000);
+      dev = svc.db.getDevice(mac)!;
+      expect(dev.ipAddress, equals('192.168.1.66'));
+      expect(dev.ipv6Address, equals('2a01:cb08:8d0e:f800:cdca:443c:ca65:5944'));
+
+      // 4. HomeLan.Device.* NumberOfStoredMeasures noise is filtered out
+      final beforeCount = svc.db.listEvents(limit: 500).length;
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'HomeLan.Device.$mac',
+          'object': {
+            'reason': 'changed',
+            'attributes': {'NumberOfStoredMeasures': '6832'},
+          },
+        },
+      }, nowMsOverride: t0 + 4000);
+      expect(svc.db.listEvents(limit: 500).length, equals(beforeCount));
+    });
+
+    test('filters real Ring/iPad Wi-Fi micro-cuts (<20s) but detects genuine flapping and sends email',
+        () async {
+      final ctx = await createConfiguredService(
+        anomalyConfig: const AnomalyConfig(
+          emailCooldownMinutes: 120,
+          microCutDebounceSeconds: 20,
+          flappingWindowMinutes: 30,
+          flappingMinTransitions: 8,
+        ),
+      );
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      const ringMac = '54:E0:19:F3:10:8A';
+      const t0 = 1796137000000;
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: ringMac,
+          name: 'Ring-f3108a',
+          vendor: 'Ring',
+          deviceType: 'Camera',
+          ipAddress: '192.168.1.18',
+          active: true,
+          linkType: 'wifi24',
+          interfaceName: 'Wi-Fi 2.4 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: t0 - 86400000 * 10,
+          lastSeenMs: t0 - 60000,
+          lastChangedMs: t0 - 60000,
+        ),
+        nowMs: t0 - 60000,
+      );
+
+      // Replay 6 short Wi-Fi micro-cuts (1.7s, 8.9s, 2.1s...) like real Ring logs -> 0 anomalies!
+      var cursor = t0;
+      for (final durSec in const [2, 9, 2, 5, 3, 8]) {
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '0'}},
+          },
+        }, nowMsOverride: cursor);
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '1'}},
+          },
+        }, nowMsOverride: cursor + durSec * 1000);
+        cursor += 60000;
+      }
+
+      expect(svc.db.listAnomalies(mac: ringMac), isEmpty);
+      expect(ctx.sentEmails, isEmpty);
+
+      // Now simulate genuine flapping: 5 full offline/online cycles (10 transitions), each lasting 45s (>20s debounce)
+      for (int i = 0; i < 5; i++) {
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '0'}},
+          },
+        }, nowMsOverride: cursor);
+        cursor += 45000;
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '1'}},
+          },
+        }, nowMsOverride: cursor);
+        cursor += 45000;
+      }
+
+      final anomalies = svc.db.listAnomalies(mac: ringMac);
+      expect(anomalies, isNotEmpty);
+      expect(anomalies.first.type, equals(AnomalyType.connectionFlapping));
+      expect(anomalies.first.emailSent, isTrue);
+      expect(ctx.sentEmails.length, equals(1));
+      expect(ctx.sentEmails.first.subject, contains('Ring-f3108a'));
+    });
+
+    test('detects upload spike against 7d baseline and strictly enforces 2-hour email cooldown',
+        () async {
+      final ctx = await createConfiguredService(
+        anomalyConfig: const AnomalyConfig(
+          emailCooldownMinutes: 120, // 2h cooldown
+          learningHours: 24,
+          sensitivity: 'medium',
+          minUploadBytesPerSec: 512 * 1024,
+        ),
+      );
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      const mac = 'F8:81:1A:56:34:78';
+      const nowMs = 1796200000000;
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: mac,
+          name: 'boxvelux',
+          vendor: 'Velux',
+          deviceType: 'IoT',
+          ipAddress: '192.168.1.40',
+          active: true,
+          linkType: 'wifi24',
+          interfaceName: 'Wi-Fi 2.4 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: nowMs - 86400000 * 7,
+          lastSeenMs: nowMs - 60000,
+          lastChangedMs: nowMs - 86400000 * 7,
+        ),
+        nowMs: nowMs - 86400000 * 7,
+      );
+
+      // Seed 48h of quiet IoT baseline (~2 Ko/s upload)
+      int cumRx = 1000000;
+      int cumTx = 1000000;
+      for (int h = 48; h >= 1; h--) {
+        final ts = nowMs - h * 3600 * 1000;
+        cumRx += 50000;
+        cumTx += 40000;
+        svc.db.updateDeviceBandwidth(
+          mac: mac,
+          rxBytes: cumRx,
+          txBytes: cumTx,
+          rxBytesPerSec: 1500,
+          txBytesPerSec: 2000 + (h % 5) * 200,
+          tsMs: ts,
+        );
+      }
+
+      // First massive upload spike (4 Mo/s sustained across 2 samples) -> triggers alert + email #1
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 10000,
+        txBytes: cumTx + 20000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: nowMs,
+      );
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 20000,
+        txBytes: cumTx + 40000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: nowMs + 5000,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(ctx.sentEmails.length, equals(1));
+      expect(ctx.sentEmails.first.subject, contains('upload'));
+      expect(ctx.sentEmails.first.text, contains('2h'));
+
+      // Second spike 30 minutes later -> anomaly recorded (past 15m dedup), BUT NO EMAIL (within 2h cooldown!)
+      final tPlus30m = nowMs + 30 * 60 * 1000;
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 30000,
+        txBytes: cumTx + 60000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: tPlus30m,
+      );
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 40000,
+        txBytes: cumTx + 80000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: tPlus30m + 5000,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      final after30m = svc.db.listAnomalies(mac: mac);
+      expect(after30m.length, equals(2));
+      expect(after30m.first.emailSent, isFalse);
+      expect(ctx.sentEmails.length, equals(1));
+
+      // Third spike 2h05m after first email -> cooldown expired, sends email #2!
+      final tPlus125m = nowMs + 125 * 60 * 1000;
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 50000,
+        txBytes: cumTx + 100000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: tPlus125m,
+      );
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 60000,
+        txBytes: cumTx + 120000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: tPlus125m + 5000,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(ctx.sentEmails.length, equals(2));
+      expect(svc.db.listAnomalies(mac: mac).first.emailSent, isTrue);
+    });
+
+    test('detects unusual nocturnal activity, IPv4 DHCP churn, packet errors, dormant return & respects exclusions',
+        () async {
+      final ctx = await createConfiguredService(
+        anomalyConfig: const AnomalyConfig(
+          emailCooldownMinutes: 120,
+          learningHours: 24,
+          dormantDays: 14,
+          excludedMacs: ['AA:AA:AA:AA:AA:99'],
+        ),
+      );
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      // 1. Unusual hour activity at 03:15 local time for a daytime-only laptop
+      final nightDt = DateTime(2026, 12, 10, 3, 15);
+      final nightMs = nightDt.millisecondsSinceEpoch;
+      const laptopMac = 'D4:5D:64:AA:11:01';
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: laptopMac,
+          name: 'PC-Bureau',
+          vendor: 'Apple',
+          deviceType: 'Computer',
+          ipAddress: '192.168.1.24',
+          active: false,
+          linkType: 'wifi6',
+          interfaceName: 'Wi-Fi 6 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: nightMs - 86400000 * 10,
+          lastSeenMs: nightMs - 3600000 * 6,
+          lastChangedMs: nightMs - 3600000 * 6,
+        ),
+        nowMs: nightMs - 3600000 * 6,
+      );
+      // Seed 5 previous days active only between 09:00 and 18:00
+      for (int d = 1; d <= 5; d++) {
+        for (int h = 9; h <= 18; h += 3) {
+          final ts = DateTime(2026, 12, 10 - d, h, 0).millisecondsSinceEpoch;
+          svc.db.updateDeviceBandwidth(
+            mac: laptopMac,
+            rxBytes: 1000000 * d,
+            txBytes: 200000 * d,
+            rxBytesPerSec: 250000,
+            txBytesPerSec: 40000,
+            tsMs: ts,
+          );
+        }
+      }
+      // Wake up at 03:15 with 200 Ko/s transfer -> unusualHourActivity!
+      svc.recordWifiStationSample(
+        mac: laptopMac,
+        rxBytes: 9000000,
+        txBytes: 2000000,
+        rxBytesPerSec: 150000,
+        txBytesPerSec: 80000,
+        tsMs: nightMs,
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(
+        svc.db
+            .listAnomalies(mac: laptopMac)
+            .any((a) => a.type == AnomalyType.unusualHourActivity),
+        isTrue,
+      );
+
+      // 2. IPv4 DHCP churn (>= 3 distinct IPv4s in 1h)
+      for (final (idx, ip) in const ['192.168.1.71', '192.168.1.72', '192.168.1.73'].indexed) {
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$laptopMac',
+            'object': {
+              'reason': 'changed',
+              'attributes': {'IPAddress': ip},
+            },
+          },
+        }, nowMsOverride: nightMs + idx * 60000);
+      }
+      expect(
+        svc.db
+            .listAnomalies(mac: laptopMac)
+            .any((a) => a.type == AnomalyType.ipv4Churn),
+        isTrue,
+      );
+
+      // 3. Packet error burst from Statistics event
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$laptopMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              laptopMac: {
+                'RxBytes': 10000000,
+                'TxBytes': 3000000,
+                'DeltaRxErrors': 42,
+                'DeltaTxErrors': 18,
+              },
+            },
+          },
+        },
+      }, nowMsOverride: nightMs + 300000);
+      expect(
+        svc.db
+            .listAnomalies(mac: laptopMac)
+            .any((a) => a.type == AnomalyType.packetErrors),
+        isTrue,
+      );
+
+      // 4. Dormant device return after 20 days offline
+      const dormantMac = '11:22:33:44:55:66';
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: dormantMac,
+          name: 'Old-Tablet',
+          vendor: 'Samsung',
+          deviceType: 'Tablet',
+          ipAddress: '192.168.1.99',
+          active: false,
+          linkType: 'wifi5',
+          interfaceName: 'Wi-Fi 5 GHz',
+          trust: DeviceTrust.unknown,
+          firstSeenMs: nightMs - 86400000 * 40,
+          lastSeenMs: nightMs - 86400000 * 20,
+          lastChangedMs: nightMs - 86400000 * 20,
+        ),
+        nowMs: nightMs - 86400000 * 20,
+      );
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$dormantMac',
+          'object': {
+            'reason': 'changed',
+            'attributes': {'Active': '1'},
+          },
+        },
+      }, nowMsOverride: nightMs);
+      expect(
+        svc.db
+            .listAnomalies(mac: dormantMac)
+            .any((a) => a.type == AnomalyType.dormantDeviceReturn),
+        isTrue,
+      );
+
+      // 5. Excluded MAC generates zero anomalies even on huge packet errors
+      const excludedMac = 'AA:AA:AA:AA:AA:99';
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: excludedMac,
+          name: 'Noisy-NAS',
+          vendor: 'Synology',
+          deviceType: 'NAS',
+          ipAddress: '192.168.1.50',
+          active: true,
+          linkType: 'eth',
+          interfaceName: 'ETH1',
+          trust: DeviceTrust.known,
+          firstSeenMs: nightMs - 86400000 * 30,
+          lastSeenMs: nightMs,
+          lastChangedMs: nightMs,
+        ),
+        nowMs: nightMs,
+      );
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$excludedMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              excludedMac: {
+                'RxBytes': 5000000,
+                'TxBytes': 5000000,
+                'DeltaRxErrors': 500,
+                'DeltaTxErrors': 500,
+              },
+            },
+          },
+        },
+      }, nowMsOverride: nightMs + 60000);
+      expect(svc.db.listAnomalies(mac: excludedMac), isEmpty);
+    });
+
+    test('differential pruneOldHistory retains meaningful events while capping verbose telemetry',
+        () {
+      final db = MonitorDatabase.openInMemory();
+      addTearDown(db.close);
+      const nowMs = 1796200000000;
+
+      // Insert 10-day-old meaningful event (should survive 30d retention!)
+      db.insertEvent(
+        deviceMac: 'AA:BB:CC:00:00:01',
+        deviceName: 'NAS',
+        reason: 'anomaly',
+        summary: 'Old anomaly still within 30d',
+        rawJson: '{}',
+        tsMs: nowMs - const Duration(days: 10).inMilliseconds,
+      );
+      // Insert 3-day-old Statistics event (should be pruned by 48h telemetry cutoff!)
+      db.insertEvent(
+        deviceMac: 'AA:BB:CC:00:00:01',
+        deviceName: 'NAS',
+        reason: 'Statistics',
+        summary: 'Old stats',
+        rawJson: '{}',
+        tsMs: nowMs - const Duration(days: 3).inMilliseconds,
+      );
+      // Insert recent Statistics event (should survive)
+      db.insertEvent(
+        deviceMac: 'AA:BB:CC:00:00:01',
+        deviceName: 'NAS',
+        reason: 'Statistics',
+        summary: 'Recent stats',
+        rawJson: '{}',
+        tsMs: nowMs - const Duration(minutes: 5).inMilliseconds,
+      );
+
+      db.pruneOldHistory(retentionDays: 14, nowMs: nowMs);
+
+      final remaining = db.listEvents(limit: 50);
+      expect(remaining.any((e) => e.summary == 'Old anomaly still within 30d'), isTrue);
+      expect(remaining.any((e) => e.summary == 'Old stats'), isFalse);
+      expect(remaining.any((e) => e.summary == 'Recent stats'), isTrue);
     });
   });
 }

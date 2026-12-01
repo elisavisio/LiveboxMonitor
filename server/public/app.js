@@ -9,10 +9,13 @@
     devices: [],
     topology: null,
     events: [],
+    anomalies: [],
     filter: 'active_ip',
     sort: 'name',
     search: '',
     eventSearch: '',
+    anomalyFilter: 'unacked',
+    anomalySearch: '',
     selectedMac: null,
     graphHours: 24,
     graphDetail: null,
@@ -131,6 +134,8 @@
     document.querySelectorAll('.tab-panel').forEach((p) => p.classList.toggle('active', p.id === `tab-${name}`));
     if (name === 'graphs') {
       loadSelectedDeviceGraphs();
+    } else if (name === 'anomalies') {
+      loadAnomalies();
     } else if (name === 'events') {
       loadEvents();
     } else if (name === 'config') {
@@ -164,6 +169,9 @@
     }
     $('header-subtitle').textContent = `${ov.liveboxModel || 'Livebox'} (${ov.liveboxIp || '—'}) · ${ov.statusMessage || ''}`;
     $('btn-sim-device').classList.toggle('hidden', !ov.demoMode);
+    if ($('btn-sim-anomaly')) {
+      $('btn-sim-anomaly').classList.toggle('hidden', !ov.demoMode);
+    }
 
     $('kpi-active').textContent = s.activeWithIp ?? 0;
     $('kpi-active-sub').textContent = `${s.wifiActive ?? 0} Wi-Fi · ${s.ethActive ?? 0} Ethernet`;
@@ -180,6 +188,13 @@
     const unk = s.unknownDevices || 0;
     unkBadge.textContent = unk;
     unkBadge.classList.toggle('hidden', unk === 0);
+
+    const anomBadge = $('tab-anomalies-badge');
+    if (anomBadge) {
+      const unacked = s.unacknowledgedAnomalies || 0;
+      anomBadge.textContent = unacked;
+      anomBadge.classList.toggle('hidden', unacked === 0);
+    }
   }
 
   // ---------------- Topology SVG Map + Connection Tree ----------------
@@ -831,6 +846,104 @@
     canvas.onmouseleave = () => tooltip.classList.add('hidden');
   }
 
+  // ---------------- Anomalies Table ----------------
+  async function loadAnomalies({ silent = false } = {}) {
+    try {
+      const res = await api('/api/anomalies?limit=200');
+      state.anomalies = res.anomalies || [];
+      renderAnomaliesTable();
+    } catch (e) {
+      if (!silent) {
+        toast(`Erreur anomalies : ${e.message}`, true);
+      }
+    }
+  }
+
+  function renderAnomaliesTable() {
+    const tbody = $('anomalies-tbody');
+    if (!tbody) return;
+    const q = state.anomalySearch.trim().toLowerCase();
+    const list = state.anomalies.filter((a) => {
+      if (state.anomalyFilter === 'unacked' && a.acknowledged) return false;
+      if (!q) return true;
+      return (a.deviceName || '').toLowerCase().includes(q) ||
+        (a.deviceMac || '').toLowerCase().includes(q) ||
+        (a.typeLabel || a.type || '').toLowerCase().includes(q) ||
+        (a.title || '').toLowerCase().includes(q) ||
+        (a.description || '').toLowerCase().includes(q);
+    });
+
+    if (!list.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="muted" style="text-align:center;padding:24px;">Aucune anomalie détectée pour ce filtre.</td></tr>';
+      return;
+    }
+
+    tbody.innerHTML = list.map((a, idx) => {
+      const sevCls = a.severity === 'critical' ? 'pill-red'
+        : a.severity === 'warning' ? 'pill-amber'
+        : 'pill-cyan';
+      const mailBadge = a.emailSent
+        ? '<span class="pill pill-green">✉️ Envoyé</span>'
+        : '<span class="pill pill-neutral">—</span>';
+      const metricTags = Object.entries(a.metrics || {})
+        .slice(0, 4)
+        .map(([k, v]) => `<span class="metric-tag mono">${esc(k)}: ${esc(v)}</span>`)
+        .join('');
+      return `
+        <tr class="${a.acknowledged ? 'row-acked' : ''}">
+          <td class="mono">${esc(formatDateTime(a.timestampMs))}</td>
+          <td><span class="pill ${sevCls}">${esc(a.severityLabel || a.severity)}</span></td>
+          <td>
+            <div class="dev-name-main">${esc(a.deviceName)}</div>
+            <div class="muted-sm mono">${esc(a.deviceMac)}</div>
+          </td>
+          <td>
+            <div class="anomaly-title">${esc(a.title)}</div>
+            <div class="anomaly-desc">${esc(a.description)}</div>
+            ${metricTags ? `<div class="metrics-inline">${metricTags}</div>` : ''}
+          </td>
+          <td>${mailBadge}</td>
+          <td>
+            <div class="btn-group">
+              ${!a.acknowledged ? `<button class="btn btn-sm btn-accent js-ack-anom" data-id="${a.id}">✓ Acquitter</button>` : '<span class="muted-sm">Acquittée</span>'}
+              <button class="btn btn-sm btn-ghost js-anom-graph" data-mac="${esc(a.deviceMac)}">📈</button>
+              <button class="btn btn-sm btn-ghost js-anom-json" data-idx="${idx}">JSON</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    }).join('');
+
+    tbody.querySelectorAll('.js-ack-anom').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = Number(btn.dataset.id);
+        try {
+          await api('/api/anomalies/ack', {
+            method: 'POST',
+            body: JSON.stringify({ id }),
+          });
+          const item = state.anomalies.find((x) => x.id === id);
+          if (item) item.acknowledged = true;
+          renderAnomaliesTable();
+          refreshOverviewAndTopology();
+        } catch (err) {
+          toast(`Erreur : ${err.message}`, true);
+        }
+      });
+    });
+
+    tbody.querySelectorAll('.js-anom-graph').forEach((btn) => {
+      btn.addEventListener('click', () => openDeviceGraphs(btn.dataset.mac));
+    });
+
+    tbody.querySelectorAll('.js-anom-json').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const a = list[Number(btn.dataset.idx)];
+        showModal(`Anomalie : ${a.typeLabel || a.type} (${a.deviceMac})`, `<pre class="modal-pre">${esc(JSON.stringify(a, null, 2))}</pre>`);
+      });
+    });
+  }
+
   // ---------------- Events Table ----------------
   async function loadEvents({ silent = false } = {}) {
     try {
@@ -861,7 +974,8 @@
     }
 
     tbody.innerHTML = list.map((ev, idx) => {
-      const reasonCls = ev.reason === 'new_device' ? 'pill-amber'
+      const reasonCls = ev.reason === 'anomaly' ? 'pill-red'
+        : ev.reason === 'new_device' ? 'pill-amber'
         : ev.reason === 'email_sent' ? 'pill-green'
         : ev.reason === 'email_error' ? 'pill-red'
         : 'pill-neutral';
@@ -892,7 +1006,11 @@
   // ---------------- Config Forms ----------------
   async function loadConfig() {
     try {
-      const [lb, smtp] = await Promise.all([api('/api/config/livebox'), api('/api/config/smtp')]);
+      const [lb, smtp, anom] = await Promise.all([
+        api('/api/config/livebox'),
+        api('/api/config/smtp'),
+        api('/api/config/anomalies'),
+      ]);
       const lc = lb.config || {};
       $('cfg-lb-url').value = lc.url || 'http://livebox.home/';
       $('cfg-lb-user').value = lc.username || 'admin';
@@ -914,6 +1032,19 @@
       $('cfg-smtp-to').value = sc.toAddresses || '';
       $('cfg-smtp-ssl').checked = !!sc.useSsl;
       $('cfg-smtp-insecure').checked = !!sc.allowInsecure;
+
+      const ac = anom.config || {};
+      if ($('cfg-anom-enabled')) {
+        $('cfg-anom-enabled').checked = ac.enabled !== false;
+        $('cfg-anom-email').checked = ac.emailEnabled !== false;
+        $('cfg-anom-cooldown').value = ac.emailCooldownMinutes ?? 120;
+        $('cfg-anom-sensitivity').value = ac.sensitivity || 'medium';
+        $('cfg-anom-learning').value = ac.learningHours ?? 24;
+        $('cfg-anom-debounce').value = ac.microCutDebounceSeconds ?? 20;
+        $('cfg-anom-flapping').value = ac.flappingMinTransitions ?? 8;
+        $('cfg-anom-dormant').value = ac.dormantDays ?? 14;
+        $('cfg-anom-excluded').value = Array.isArray(ac.excludedMacs) ? ac.excludedMacs.join(', ') : '';
+      }
     } catch (e) {
       toast(`Erreur config : ${e.message}`, true);
     }
@@ -978,6 +1109,53 @@
         msg.className = 'form-msg text-red';
       }
     });
+
+    if ($('anomaly-form')) {
+      $('anomaly-form').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const msg = $('cfg-anom-msg');
+        msg.textContent = 'Enregistrement...';
+        try {
+          await api('/api/config/anomalies', {
+            method: 'POST',
+            body: JSON.stringify({
+              enabled: $('cfg-anom-enabled').checked,
+              emailEnabled: $('cfg-anom-email').checked,
+              emailCooldownMinutes: Number($('cfg-anom-cooldown').value) || 120,
+              sensitivity: $('cfg-anom-sensitivity').value || 'medium',
+              learningHours: Number($('cfg-anom-learning').value) ?? 24,
+              microCutDebounceSeconds: Number($('cfg-anom-debounce').value) ?? 20,
+              flappingMinTransitions: Number($('cfg-anom-flapping').value) || 8,
+              dormantDays: Number($('cfg-anom-dormant').value) || 14,
+              excludedMacs: $('cfg-anom-excluded').value,
+            }),
+          });
+          msg.textContent = '✓ Paramètres de détection enregistrés !';
+          msg.className = 'form-msg text-green';
+        } catch (err) {
+          msg.textContent = `✗ ${err.message}`;
+          msg.className = 'form-msg text-red';
+        }
+      });
+    }
+
+    if ($('btn-test-anomaly')) {
+      $('btn-test-anomaly').addEventListener('click', async () => {
+        const msg = $('cfg-anom-msg');
+        msg.textContent = 'Déclenchement d\'une anomalie test...';
+        try {
+          const res = await api('/api/demo/anomaly', { method: 'POST', body: '{}' });
+          const sent = res.anomaly?.emailSent;
+          msg.textContent = sent
+            ? '✓ Anomalie créée et email d\'alerte envoyé !'
+            : '✓ Anomalie créée (email non envoyé : SMTP inactif ou cooldown actif).';
+          msg.className = 'form-msg text-green';
+        } catch (err) {
+          msg.textContent = `✗ ${err.message}`;
+          msg.className = 'form-msg text-red';
+        }
+      });
+    }
   }
 
   function readSmtpFormPayload() {
@@ -1049,6 +1227,16 @@
       const payload = JSON.parse(e.data);
       toast(`🚨 ${payload.message || 'Nouvel équipement inconnu détecté !'}`, true);
       loadAll();
+    });
+
+    es.addEventListener('anomaly', (e) => {
+      const anom = JSON.parse(e.data);
+      if (anom.id != null && !state.anomalies.some((a) => a.id === anom.id)) {
+        state.anomalies.unshift(anom);
+        if (state.anomalies.length > 250) state.anomalies.pop();
+      }
+      renderAnomaliesTable();
+      toast(`🛡️ [${anom.severityLabel || anom.severity}] ${anom.title || 'Anomalie détectée'}`, true);
     });
 
     es.addEventListener('event', (e) => {
@@ -1123,6 +1311,9 @@
       if (document.getElementById('tab-graphs').classList.contains('active')) {
         loadSelectedDeviceGraphs();
       }
+      if (document.getElementById('tab-anomalies')?.classList.contains('active')) {
+        loadAnomalies({ silent: true });
+      }
       if (document.getElementById('tab-events').classList.contains('active')) {
         loadEvents({ silent: true });
       }
@@ -1142,20 +1333,23 @@
 
   async function loadAll() {
     try {
-      const [ov, devs, topo, evs] = await Promise.all([
+      const [ov, devs, topo, evs, anoms] = await Promise.all([
         api('/api/overview'),
         api('/api/devices'),
         api('/api/topology'),
         api('/api/events?limit=150'),
+        api('/api/anomalies?limit=200'),
       ]);
       state.overview = ov;
       state.devices = devs.devices || [];
       state.topology = topo.topology;
       state.events = evs.events || [];
+      state.anomalies = anoms.anomalies || [];
       renderOverview();
       renderTopology();
       renderDevicesTable();
       populateGraphDevicePicker();
+      renderAnomaliesTable();
       renderEventsTable();
       updateAutoRefreshBadge();
       if (document.getElementById('tab-graphs').classList.contains('active')) {
@@ -1229,6 +1423,45 @@
       });
     });
 
+    if ($('anomaly-filters')) {
+      $('anomaly-filters').querySelectorAll('.chip').forEach((chip) => {
+        chip.addEventListener('click', () => {
+          $('anomaly-filters').querySelectorAll('.chip').forEach((c) => c.classList.remove('active'));
+          chip.classList.add('active');
+          state.anomalyFilter = chip.dataset.filter;
+          renderAnomaliesTable();
+        });
+      });
+    }
+
+    if ($('anomaly-search')) {
+      $('anomaly-search').addEventListener('input', (e) => {
+        state.anomalySearch = e.target.value;
+        renderAnomaliesTable();
+      });
+    }
+
+    if ($('btn-refresh-anomalies')) {
+      $('btn-refresh-anomalies').addEventListener('click', loadAnomalies);
+    }
+
+    if ($('btn-ack-all-anomalies')) {
+      $('btn-ack-all-anomalies').addEventListener('click', async () => {
+        try {
+          await api('/api/anomalies/ack', {
+            method: 'POST',
+            body: JSON.stringify({ all: true }),
+          });
+          state.anomalies.forEach((a) => { a.acknowledged = true; });
+          renderAnomaliesTable();
+          refreshOverviewAndTopology();
+          toast('Toutes les anomalies ont été acquittées.');
+        } catch (err) {
+          toast(`Erreur : ${err.message}`, true);
+        }
+      });
+    }
+
     $('event-search').addEventListener('input', (e) => {
       state.eventSearch = e.target.value;
       renderEventsTable();
@@ -1244,6 +1477,16 @@
         toast(`Erreur simulation : ${e.message}`, true);
       }
     });
+
+    if ($('btn-sim-anomaly')) {
+      $('btn-sim-anomaly').addEventListener('click', async () => {
+        try {
+          await api('/api/demo/anomaly', { method: 'POST', body: '{}' });
+        } catch (e) {
+          toast(`Erreur simulation anomalie : ${e.message}`, true);
+        }
+      });
+    }
 
     $('modal-close').addEventListener('click', () => $('modal-backdrop').classList.add('hidden'));
     $('modal-backdrop').addEventListener('click', (e) => {
