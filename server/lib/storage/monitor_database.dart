@@ -843,6 +843,16 @@ class MonitorDatabase {
 
     _db.execute('DELETE FROM bandwidth_samples WHERE ts_ms < ?', [bwCutoff]);
 
+    // Scrub legacy impossible counter-reset artifacts (e.g. 859 MB/s = 2^32 / 5s)
+    _db.execute(
+      '''
+      DELETE FROM bandwidth_samples
+      WHERE rx_bps > 1250000000 OR tx_bps > 1250000000
+         OR ((rx_bps > 400000000 OR tx_bps > 400000000)
+             AND mac IN (SELECT mac FROM devices WHERE link_type != 'eth'))
+      ''',
+    );
+
     // Verbose telemetry events (Statistics / HomeLan) are capped aggressively so
     // they do not evict meaningful device state/security events.
     _db.execute(

@@ -1292,7 +1292,7 @@ void main() {
         );
       }
 
-      // First massive upload spike (4 Mo/s sustained across 2 samples) -> triggers alert + email #1
+      // First 2 samples alone MUST NOT trigger yet (requires 3 consecutive samples)
       svc.recordWifiStationSample(
         mac: mac,
         rxBytes: cumRx + 10000,
@@ -1309,6 +1309,19 @@ void main() {
         txBytesPerSec: 4 * 1024 * 1024,
         tsMs: nowMs + 5000,
       );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(ctx.sentEmails, isEmpty);
+      expect(svc.db.listAnomalies(mac: mac), isEmpty);
+
+      // 3rd consecutive sample confirms sustained upload spike -> triggers alert + email #1
+      svc.recordWifiStationSample(
+        mac: mac,
+        rxBytes: cumRx + 30000,
+        txBytes: cumTx + 60000000,
+        rxBytesPerSec: 2000,
+        txBytesPerSec: 4 * 1024 * 1024,
+        tsMs: nowMs + 10000,
+      );
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       expect(ctx.sentEmails.length, equals(1));
@@ -1317,22 +1330,16 @@ void main() {
 
       // Second spike 30 minutes later -> anomaly recorded (past 15m dedup), BUT NO EMAIL (within 2h cooldown!)
       final tPlus30m = nowMs + 30 * 60 * 1000;
-      svc.recordWifiStationSample(
-        mac: mac,
-        rxBytes: cumRx + 30000,
-        txBytes: cumTx + 60000000,
-        rxBytesPerSec: 2000,
-        txBytesPerSec: 4 * 1024 * 1024,
-        tsMs: tPlus30m,
-      );
-      svc.recordWifiStationSample(
-        mac: mac,
-        rxBytes: cumRx + 40000,
-        txBytes: cumTx + 80000000,
-        rxBytesPerSec: 2000,
-        txBytesPerSec: 4 * 1024 * 1024,
-        tsMs: tPlus30m + 5000,
-      );
+      for (int k = 0; k < 3; k++) {
+        svc.recordWifiStationSample(
+          mac: mac,
+          rxBytes: cumRx + (40000 + k * 10000),
+          txBytes: cumTx + (80000000 + k * 20000000),
+          rxBytesPerSec: 2000,
+          txBytesPerSec: 4 * 1024 * 1024,
+          tsMs: tPlus30m + k * 5000,
+        );
+      }
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       final after30m = svc.db.listAnomalies(mac: mac);
@@ -1342,26 +1349,147 @@ void main() {
 
       // Third spike 2h05m after first email -> cooldown expired, sends email #2!
       final tPlus125m = nowMs + 125 * 60 * 1000;
-      svc.recordWifiStationSample(
-        mac: mac,
-        rxBytes: cumRx + 50000,
-        txBytes: cumTx + 100000000,
-        rxBytesPerSec: 2000,
-        txBytesPerSec: 4 * 1024 * 1024,
-        tsMs: tPlus125m,
-      );
-      svc.recordWifiStationSample(
-        mac: mac,
-        rxBytes: cumRx + 60000,
-        txBytes: cumTx + 120000000,
-        rxBytesPerSec: 2000,
-        txBytesPerSec: 4 * 1024 * 1024,
-        tsMs: tPlus125m + 5000,
-      );
+      for (int k = 0; k < 3; k++) {
+        svc.recordWifiStationSample(
+          mac: mac,
+          rxBytes: cumRx + (70000 + k * 10000),
+          txBytes: cumTx + (140000000 + k * 20000000),
+          rxBytesPerSec: 2000,
+          txBytesPerSec: 4 * 1024 * 1024,
+          tsMs: tPlus125m + k * 5000,
+        );
+      }
       await Future<void>.delayed(const Duration(milliseconds: 50));
 
       expect(ctx.sentEmails.length, equals(2));
       expect(svc.db.listAnomalies(mac: mac).first.emailSent, isTrue);
+    });
+
+    test('ignores Wi-Fi station counter resets (no bogus 859 MB/s wrap spike) and scrubs legacy glitch rows',
+        () async {
+      final ctx = await createConfiguredService(
+        anomalyConfig: const AnomalyConfig(
+          emailCooldownMinutes: 120,
+          learningHours: 24,
+          sensitivity: 'high',
+        ),
+      );
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      const iphoneMac = '42:8D:D8:67:AA:80';
+      const nowMs = 1796210000000;
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: iphoneMac,
+          name: 'iPhoneSophie',
+          vendor: 'Apple',
+          deviceType: 'Phone',
+          ipAddress: '192.168.1.33',
+          active: true,
+          linkType: 'wifi5',
+          interfaceName: 'Wi-Fi 5 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: nowMs - 86400000 * 7,
+          lastSeenMs: nowMs - 60000,
+          lastChangedMs: nowMs - 86400000 * 7,
+        ),
+        nowMs: nowMs - 86400000 * 7,
+      );
+
+      // Seed 48h baseline (~3 Ko/s)
+      for (int h = 48; h >= 1; h--) {
+        svc.db.updateDeviceBandwidth(
+          mac: iphoneMac,
+          rxBytes: 100000 + (48 - h) * 10000,
+          txBytes: 50000 + (48 - h) * 5000,
+          rxBytesPerSec: 3000,
+          txBytesPerSec: 1500,
+          tsMs: nowMs - h * 3600 * 1000,
+        );
+      }
+
+      // 1. Reproduce exact Livebox counter reset on Wi-Fi re-association:
+      //    prev RxBytes = 250_000 -> 5s later curr RxBytes = 1_200 (previously treated as 2^32 wrap = 859 MB/s!)
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$iphoneMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              iphoneMac: {'RxBytes': 250000, 'TxBytes': 80000},
+            },
+          },
+        },
+      }, nowMsOverride: nowMs);
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$iphoneMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              iphoneMac: {'RxBytes': 1200, 'TxBytes': 400},
+            },
+          },
+        },
+      }, nowMsOverride: nowMs + 5000);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+
+      expect(svc.db.listAnomalies(mac: iphoneMac), isEmpty);
+      expect(ctx.sentEmails, isEmpty);
+      expect(svc.db.getDevice(iphoneMac)!.rxBytesPerSec, lessThan(10000));
+
+      // 2. Direct implausible rate (859 MB/s) fed to AnomalyDetector is also rejected
+      final bogus = svc.anomalyDetector.evaluateBandwidthSample(
+        svc.db,
+        svc.db.getDevice(iphoneMac)!,
+        rxBps: 859e6,
+        txBps: 1000,
+        nowMs: nowMs + 10000,
+      );
+      expect(bogus, isEmpty);
+
+      // 3. Real 32-bit wrap near 0xFFFFFFFF (0xFFFF0000 -> 0x00010000 over 5s = 26214.4 B/s) works cleanly
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$iphoneMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              iphoneMac: {'RxBytes': 0xFFFF0000, 'TxBytes': 100000},
+            },
+          },
+        },
+      }, nowMsOverride: nowMs + 20000);
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$iphoneMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              iphoneMac: {'RxBytes': 0x00010000, 'TxBytes': 105000},
+            },
+          },
+        },
+      }, nowMsOverride: nowMs + 25000);
+      expect(svc.db.getDevice(iphoneMac)!.rxBytesPerSec, closeTo(26214.4, 5.0));
+
+      // 4. Legacy 859 MB/s spike already sitting in SQLite is scrubbed by pruneOldHistory
+      svc.db.updateDeviceBandwidth(
+        mac: iphoneMac,
+        rxBytes: 999999999,
+        txBytes: 100000,
+        rxBytesPerSec: 859000000,
+        txBytesPerSec: 1000,
+        tsMs: nowMs - 60000,
+      );
+      svc.db.pruneOldHistory(retentionDays: 14, nowMs: nowMs + 30000);
+      final remainingBw = svc.db.getBandwidthHistory(
+        iphoneMac,
+        sinceMs: nowMs - 86400000 * 3,
+        maxPoints: 500,
+      );
+      expect(remainingBw.any((p) => p.rxBytesPerSec > 400000000), isFalse);
     });
 
     test('detects unusual nocturnal activity, IPv4 DHCP churn, packet errors, dormant return & respects exclusions',

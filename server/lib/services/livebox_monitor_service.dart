@@ -27,7 +27,7 @@ class _ByteCounter {
 /// - Maintains Livebox -> Repeaters -> Eth/Wi-Fi -> Devices topology tree.
 /// - Detects behavioral anomalies and dispatches SMTP alerts with cooldown.
 class LiveboxMonitorService {
-  static const String appVersion = '1.2.2';
+  static const String appVersion = '1.2.3';
 
   static final RegExp _macPattern =
       RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
@@ -1183,47 +1183,71 @@ class LiveboxMonitorService {
     final dtSec = (tsMs - prev.tsMs) / 1000.0;
     if (dtSec <= 0.2) return null;
 
-    int delta(int curr, int old) {
+    final dev = db.getDevice(mac);
+    final maxPlausibleBps = AnomalyDetector.maxPlausibleBytesPerSec(
+      dev,
+      isWifi: counterKey.startsWith('wifi:'),
+    );
+
+    // Compute counter delta safely:
+    // - A real 32-bit unsigned wrap only occurs when `old` was near 0xFFFFFFFF
+    //   (>= 0xC0000000, ~3.2 GiB) and `curr` wrapped to a low value (<= 0x40000000).
+    // - When a Wi-Fi client sleeps/roams/re-associates, Livebox resets the
+    //   station byte counter back to 0 (e.g. old=200 KB, curr=0). Treating that
+    //   reset as a 32-bit wrap produced a bogus ~4.29 GB / 5s = 859 MB/s spike!
+    int? safeDelta(int curr, int old) {
+      if (curr < 0 || old < 0) return null;
       if (curr >= old) return curr - old;
-      // 32-bit counter wrap handling
-      if (old <= 0xFFFFFFFF && curr <= 0xFFFFFFFF) {
+      const uint32WrapHighFloor = 0xC0000000; // 3 GiB
+      const uint32WrapLowCeiling = 0x40000000; // 1 GiB
+      if (old >= uint32WrapHighFloor &&
+          old <= 0xFFFFFFFF &&
+          curr <= uint32WrapLowCeiling) {
         return (0x100000000 - old) + curr;
       }
-      return 0;
+      // Station counter reset (re-association / interface reset) -> re-baseline
+      return null;
     }
 
-    final dRx = delta(rxBytes, prev.rxBytes);
-    final dTx = delta(txBytes, prev.txBytes);
+    final dRx = safeDelta(rxBytes, prev.rxBytes);
+    final dTx = safeDelta(txBytes, prev.txBytes);
+    if (dRx == null || dTx == null) return null;
+
     final rxBps = dRx / dtSec;
     final txBps = dTx / dtSec;
 
-    if (persistToDb) {
-      final dev = db.getDevice(mac);
-      if (dev != null) {
-        db.updateDeviceBandwidth(
-          mac: mac,
-          rxBytes: rxBytes,
-          txBytes: txBytes,
-          rxBytesPerSec: rxBps,
-          txBytesPerSec: txBps,
-          tsMs: tsMs,
-        );
-        _broadcast('bandwidth', {
-          'mac': mac,
-          'rxBytesPerSec': rxBps,
-          'txBytesPerSec': txBps,
-          'timestampMs': tsMs,
-        });
-        final detected = _anomalyDetector.evaluateBandwidthSample(
-          db,
-          dev,
-          rxBps: rxBps,
-          txBps: txBps,
-          nowMs: tsMs,
-        );
-        if (detected.isNotEmpty) {
-          unawaited(_handleDetectedAnomalies(dev, detected, nowMs: tsMs));
-        }
+    // Discard physically impossible single-sample glitches (corrupted counter jump)
+    if (!rxBps.isFinite ||
+        !txBps.isFinite ||
+        rxBps > maxPlausibleBps ||
+        txBps > maxPlausibleBps) {
+      return null;
+    }
+
+    if (persistToDb && dev != null) {
+      db.updateDeviceBandwidth(
+        mac: mac,
+        rxBytes: rxBytes,
+        txBytes: txBytes,
+        rxBytesPerSec: rxBps,
+        txBytesPerSec: txBps,
+        tsMs: tsMs,
+      );
+      _broadcast('bandwidth', {
+        'mac': mac,
+        'rxBytesPerSec': rxBps,
+        'txBytesPerSec': txBps,
+        'timestampMs': tsMs,
+      });
+      final detected = _anomalyDetector.evaluateBandwidthSample(
+        db,
+        dev,
+        rxBps: rxBps,
+        txBps: txBps,
+        nowMs: tsMs,
+      );
+      if (detected.isNotEmpty) {
+        unawaited(_handleDetectedAnomalies(dev, detected, nowMs: tsMs));
       }
     }
     return (rxBps: rxBps, txBps: txBps);

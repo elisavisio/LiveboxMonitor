@@ -43,8 +43,8 @@ class AnomalyDetector {
   AnomalyConfig _config;
 
   // Rolling in-memory detectors (lightweight, bounded per MAC)
-  final Map<String, int> _consecutiveUploadSpikes = <String, int>{};
-  final Map<String, int> _consecutiveDownloadSpikes = <String, int>{};
+  final Map<String, List<double>> _recentUploadSpikes = <String, List<double>>{};
+  final Map<String, List<double>> _recentDownloadSpikes = <String, List<double>>{};
   final Map<String, List<({int tsMs, String ip})>> _ipv4History =
       <String, List<({int tsMs, String ip})>>{};
   final Map<String, List<({int tsMs, int errors})>> _packetErrorWindow =
@@ -53,6 +53,29 @@ class AnomalyDetector {
   final Map<String, int> _consecutiveRssiDrops = <String, int>{};
   final Map<String, int> _lastRecordedMs = <String, int>{};
   final Map<String, int> _lastEmailSentMs = <String, int>{};
+
+  /// Number of consecutive valid samples above threshold required before
+  /// raising a bandwidth spike anomaly (eliminates single-poll glitches).
+  static const int requiredSpikeConfirmationSamples = 3;
+
+  /// Returns a conservative physical ceiling (bytes/sec) above which a rate
+  /// sample is considered a counter-reset artifact rather than real traffic.
+  static double maxPlausibleBytesPerSec(ServerDevice? device, {bool isWifi = false}) {
+    final wifi = isWifi || (device?.isWifi ?? false);
+    final linkMbps = device?.linkSpeedMbps;
+    if (wifi) {
+      // Wi-Fi 5/6/6E home LAN: cap at 312.5 MB/s (2.5 Gbps) or 1.25x negotiated PHY
+      if (linkMbps != null && linkMbps > 0) {
+        return max(250e6, min(500e6, (linkMbps * 125000.0) * 1.25));
+      }
+      return 312.5e6; // 2.5 Gbps
+    }
+    // Ethernet (up to 10G LAN port on Livebox 7): cap at 1.25 GB/s (10 Gbps)
+    if (linkMbps != null && linkMbps > 0) {
+      return max(312.5e6, min(1250e6, (linkMbps * 125000.0) * 1.25));
+    }
+    return 1250e6; // 10 Gbps
+  }
 
   AnomalyDetector({
     AnomalyConfig config = const AnomalyConfig(),
@@ -66,8 +89,8 @@ class AnomalyDetector {
   }
 
   void resetState() {
-    _consecutiveUploadSpikes.clear();
-    _consecutiveDownloadSpikes.clear();
+    _recentUploadSpikes.clear();
+    _recentDownloadSpikes.clear();
     _ipv4History.clear();
     _packetErrorWindow.clear();
     _rssiHistory.clear();
@@ -219,14 +242,16 @@ class AnomalyDetector {
     required int nowMs,
   }) {
     final mac = device.mac.toUpperCase();
-    final counterMap =
-        isUpload ? _consecutiveUploadSpikes : _consecutiveDownloadSpikes;
+    final bufferMap =
+        isUpload ? _recentUploadSpikes : _recentDownloadSpikes;
     final floor = isUpload
         ? _config.minUploadBytesPerSec
         : _config.minDownloadBytesPerSec;
+    final maxPlausible = maxPlausibleBytesPerSec(device);
 
-    if (observedBps < floor) {
-      counterMap[mac] = 0;
+    // Reject physically impossible counter-reset artifacts (e.g. 32-bit wrap glitch = 859 MB/s on Wi-Fi)
+    if (!observedBps.isFinite || observedBps < floor || observedBps > maxPlausible) {
+      bufferMap.remove(mac);
       return null;
     }
 
@@ -234,26 +259,47 @@ class AnomalyDetector {
     // so an ongoing spike never inflates its own baseline.
     final baselineEnd = nowMs - const Duration(minutes: 10).inMilliseconds;
     final baselineStart = nowMs - const Duration(days: 7).inMilliseconds;
-    final samples = db.getRawBandwidthWindow(
+    final rawSamples = db.getRawBandwidthWindow(
       mac,
       sinceMs: baselineStart,
       untilMs: baselineEnd,
     );
 
+    // Exclude legacy counter-glitch outliers from baseline statistics
+    final samples = rawSamples
+        .where((s) {
+          final v = isUpload ? s.txBps : s.rxBps;
+          return v.isFinite && v >= 0 && v <= maxPlausible;
+        })
+        .toList();
+
     if (samples.length < 20) {
-      counterMap[mac] = 0;
+      bufferMap.remove(mac);
       return null;
     }
 
     final historySpanMs = samples.last.tsMs - samples.first.tsMs;
     final requiredSpanMs = _config.learningHours * 3600 * 1000;
     if (historySpanMs < requiredSpanMs) {
-      counterMap[mac] = 0;
+      bufferMap.remove(mac);
       return null;
     }
 
-    final values = samples
-        .map((s) => isUpload ? s.txBps : s.rxBps)
+    // Aggregate baseline samples into 15-minute buckets (mean per bucket) so
+    // dense 5-second Wi-Fi bursts cannot disproportionately inflate the 95th
+    // percentile compared to sparser Ethernet or idle periods.
+    const bucketMs = 15 * 60 * 1000;
+    final bucketSums = <int, double>{};
+    final bucketCounts = <int, int>{};
+    for (final s in samples) {
+      final b = s.tsMs ~/ bucketMs;
+      final v = isUpload ? s.txBps : s.rxBps;
+      bucketSums[b] = (bucketSums[b] ?? 0) + v;
+      bucketCounts[b] = (bucketCounts[b] ?? 0) + 1;
+    }
+
+    final values = bucketSums.entries
+        .map((e) => e.value / bucketCounts[e.key]!)
         .toList()
       ..sort();
 
@@ -275,36 +321,46 @@ class AnomalyDetector {
     );
 
     if (observedBps < threshold) {
-      counterMap[mac] = 0;
+      bufferMap.remove(mac);
       return null;
     }
 
-    final streak = (counterMap[mac] ?? 0) + 1;
-    counterMap[mac] = streak;
+    final buf = bufferMap.putIfAbsent(mac, () => <double>[]);
+    buf.add(observedBps);
+    if (buf.length > requiredSpikeConfirmationSamples) {
+      buf.removeAt(0);
+    }
 
-    // Require 2 consecutive samples above threshold unless spike is extreme (>= 2x threshold)
-    if (streak < 2 && observedBps < threshold * 2.0) {
+    // Always require sustained traffic across 3 consecutive samples (no single-sample bypass)
+    if (buf.length < requiredSpikeConfirmationSamples) {
       return null;
     }
 
-    final ratio = p95 > 1024 ? observedBps / p95 : observedBps / max(median, 1024);
-    final isCritical = observedBps >= threshold * 2.5 ||
+    final sortedRecent = List<double>.from(buf)..sort();
+    final smoothedBps = _percentile(sortedRecent, 0.50);
+    if (smoothedBps < threshold) {
+      return null;
+    }
+
+    final ratio = p95 > 1024 ? smoothedBps / p95 : smoothedBps / max(median, 1024);
+    final isCritical = smoothedBps >= threshold * 2.5 ||
         (isUpload && device.trust == DeviceTrust.unknown);
 
     return DetectedAnomalyCandidate(
       type: isUpload ? AnomalyType.uploadSpike : AnomalyType.downloadSpike,
       severity: isCritical ? AnomalySeverity.critical : AnomalySeverity.warning,
       title: isUpload
-          ? 'Pic d\'upload inhabituel sur ${device.name}'
+          ? "Pic d'upload inhabituel sur ${device.name}"
           : 'Pic de téléchargement inhabituel sur ${device.name}',
       description: isUpload
-          ? '${device.name} émet actuellement ${_fmtBytesRate(observedBps)} (${_fmtBitRate(observedBps)}), soit ${ratio.toStringAsFixed(1)}× son niveau habituel (P95 : ${_fmtBytesRate(p95)}).'
-          : '${device.name} télécharge actuellement ${_fmtBytesRate(observedBps)} (${_fmtBitRate(observedBps)}), soit ${ratio.toStringAsFixed(1)}× son niveau habituel (P95 : ${_fmtBytesRate(p95)}).',
+          ? '${device.name} émet actuellement ${_fmtBytesRate(smoothedBps)} (${_fmtBitRate(smoothedBps)}, lissé sur ${buf.length} mesures), soit ${ratio.toStringAsFixed(1)}× son niveau habituel (P95 : ${_fmtBytesRate(p95)}).'
+          : '${device.name} télécharge actuellement ${_fmtBytesRate(smoothedBps)} (${_fmtBitRate(smoothedBps)}, lissé sur ${buf.length} mesures), soit ${ratio.toStringAsFixed(1)}× son niveau habituel (P95 : ${_fmtBytesRate(p95)}).',
       metrics: {
-        'Débit observé': '${_fmtBytesRate(observedBps)} (${_fmtBitRate(observedBps)})',
+        'Débit observé (médiane ${buf.length} mesures)':
+            '${_fmtBytesRate(smoothedBps)} (${_fmtBitRate(smoothedBps)})',
         'Médiane habituelle (7j)': _fmtBytesRate(median),
         '95e percentile (7j)': _fmtBytesRate(p95),
-        'Seuil d\'alerte': _fmtBytesRate(threshold),
+        "Seuil d'alerte": _fmtBytesRate(threshold),
         'Facteur vs P95': '${ratio.toStringAsFixed(1)}×',
         'Échantillons baseline': samples.length,
       },
@@ -483,6 +539,20 @@ class AnomalyDetector {
     final lookbackEnd = nowMs - const Duration(hours: 2).inMilliseconds;
     if (lookbackEnd <= lookbackStart) return null;
 
+    // Always-on 24/7 devices (NAS, IoT sensors, repeaters, cameras) have high
+    // presence uptime across all hours -> never flag them as unusual hour.
+    final uptimeStart = max(lookbackStart, device.firstSeenMs);
+    if (lookbackEnd > uptimeStart) {
+      final timeline = db.getPresenceTimeline(
+        mac,
+        sinceMs: uptimeStart,
+        untilMs: lookbackEnd,
+      );
+      if (timeline.uptimePercent >= 80.0) {
+        return null;
+      }
+    }
+
     final bwSamples = db.getRawBandwidthWindow(
       mac,
       sinceMs: lookbackStart,
@@ -497,6 +567,7 @@ class AnomalyDetector {
     // Track distinct past days where the device was observed at all, and which
     // hours (0..23) had activity on those days.
     final observedDays = <String>{};
+    final activeDays = <String>{};
     final activeHoursByDay = <int, Set<String>>{};
 
     for (final s in bwSamples) {
@@ -505,6 +576,7 @@ class AnomalyDetector {
       if (dk == todayKey) continue;
       observedDays.add(dk);
       if ((s.rxBps + s.txBps) >= 10 * 1024) {
+        activeDays.add(dk);
         activeHoursByDay.putIfAbsent(dt.hour, () => <String>{}).add(dk);
       }
     }
@@ -515,18 +587,19 @@ class AnomalyDetector {
       if (dk == todayKey) continue;
       observedDays.add(dk);
       if (p.online) {
+        activeDays.add(dk);
         activeHoursByDay.putIfAbsent(dt.hour, () => <String>{}).add(dk);
       }
     }
 
     final requiredDays = max(3, (_config.learningHours / 24).ceil());
-    if (observedDays.length < requiredDays) return null;
+    if (observedDays.length < requiredDays || activeDays.length < requiredDays) {
+      return null;
+    }
 
     // Require device to have been active at other hours (not permanently silent)
     final activeHoursCount = activeHoursByDay.length;
     if (activeHoursCount == 0 || activeHoursCount >= 20) {
-      // Always-on 24/7 devices (NAS, cameras, repeaters, HomeAssistant) have
-      // activity in almost every hour -> never flag them as unusual hour.
       return null;
     }
 
