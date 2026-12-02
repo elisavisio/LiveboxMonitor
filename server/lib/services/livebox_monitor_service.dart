@@ -27,7 +27,7 @@ class _ByteCounter {
 /// - Maintains Livebox -> Repeaters -> Eth/Wi-Fi -> Devices topology tree.
 /// - Detects behavioral anomalies and dispatches SMTP alerts with cooldown.
 class LiveboxMonitorService {
-  static const String appVersion = '1.2.1';
+  static const String appVersion = '1.2.2';
 
   static final RegExp _macPattern =
       RegExp(r'([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})');
@@ -1956,9 +1956,45 @@ class LiveboxMonitorService {
   Map<String, dynamic> updateAnomalyConfig(AnomalyConfig config) {
     _anomalyDetector.updateConfig(config);
     _liveDb.saveAnomalyConfig(config);
+    _broadcast('overview', getOverview());
     return {
       'saved': true,
       'config': config.toJson(),
+    };
+  }
+
+  /// Mutes or unmutes SMTP anomaly email alerts for a single device MAC while
+  /// keeping anomaly detection active in the Web UI.
+  Map<String, dynamic> setDeviceEmailMuted(String mac, bool muted) {
+    final norm = mac.trim().toUpperCase();
+    final current = _anomalyDetector.config;
+    final nextSet = Set<String>.from(current.normalizedEmailMutedMacs);
+    if (muted) {
+      nextSet.add(norm);
+    } else {
+      nextSet.remove(norm);
+    }
+    final updated = current.copyWith(emailMutedMacs: nextSet.toList()..sort());
+    _anomalyDetector.updateConfig(updated);
+    _liveDb.saveAnomalyConfig(updated);
+
+    final dev = db.getDevice(norm);
+    final ev = db.insertEvent(
+      deviceMac: norm,
+      deviceName: dev?.name ?? norm,
+      reason: 'email_mute_changed',
+      summary: muted
+          ? 'Alertes email coupées pour cet équipement (détection conservée)'
+          : 'Alertes email réactivées pour cet équipement',
+      rawJson: jsonEncode({'mac': norm, 'muted': muted}),
+    );
+    _broadcast('event', ev.toJson());
+    _broadcast('overview', getOverview());
+
+    return {
+      'mac': norm,
+      'muted': muted,
+      'config': updated.toJson(),
     };
   }
 

@@ -20,7 +20,7 @@
       <div>
         <div class="brand-title">
           Livebox Monitor <span class="muted">Server</span>
-          <span id="app-version" class="version-badge mono">v1.2.1</span>
+          <span id="app-version" class="version-badge mono">v1.2.2</span>
         </div>
         <div id="header-subtitle" class="brand-sub">Connexion en cours...</div>
       </div>
@@ -524,7 +524,17 @@
               </div>
             </div>
             <div class="form-row">
-              <label for="cfg-anom-excluded">Adresses MAC exclues de la détection (optionnel, séparées par virgule)</label>
+              <label for="cfg-anom-email-muted">Équipements exclus des alertes EMAIL (détection conservée dans l'onglet Anomalies)</label>
+              <div class="inline-picker">
+                <select id="cfg-anom-mute-select" class="input select"></select>
+                <button type="button" id="btn-anom-mute-add" class="btn btn-ghost btn-sm">🔕 Couper les mails</button>
+              </div>
+              <div id="cfg-anom-email-muted-chips" class="muted-chips"></div>
+              <input id="cfg-anom-email-muted" type="text" class="input mono" placeholder="54:E0:19:F3:10:8A (séparées par virgule)" style="margin-top:8px;" />
+              <small class="muted-sm">Idéal pour un équipement en test Wi-Fi (ex. Ring) : l'anomalie reste visible dans l'interface sans consommer votre quota SMTP/Mailjet.</small>
+            </div>
+            <div class="form-row">
+              <label for="cfg-anom-excluded">Adresses MAC exclues de toute détection (optionnel, séparées par virgule)</label>
               <input id="cfg-anom-excluded" type="text" class="input mono" placeholder="00:11:32:BB:22:02, AA:BB:CC:10:00:01" />
             </div>
             <div class="form-actions">

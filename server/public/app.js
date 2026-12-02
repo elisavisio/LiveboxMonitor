@@ -10,6 +10,7 @@
     topology: null,
     events: [],
     anomalies: [],
+    anomalyConfig: null,
     filter: 'active_ip',
     sort: 'name',
     search: '',
@@ -1254,6 +1255,7 @@
 
     tbody.innerHTML = list.map((d) => {
       const isKnown = d.trust === 'known';
+      const muted = isDeviceEmailMuted(d.mac);
       return `
         <tr>
           <td>
@@ -1284,6 +1286,9 @@
           <td>
             <div class="actions-cell">
               <button class="btn btn-sm btn-ghost js-open-graph" data-mac="${esc(d.mac)}">📈 Graphes</button>
+              <button class="btn btn-sm ${muted ? 'btn-unknown' : 'btn-ghost'} js-toggle-email-mute" data-mac="${esc(d.mac)}" data-muted="${muted ? '1' : '0'}" title="${muted ? 'Alertes email d\'anomalie coupées — cliquer pour réactiver' : 'Couper les alertes email d\'anomalie pour cet équipement'}">
+                ${muted ? '🔕 Mails coupés' : '🔔 Mails'}
+              </button>
               <button class="btn btn-sm btn-ghost js-edit-note" data-mac="${esc(d.mac)}">📝 Note</button>
             </div>
           </td>
@@ -1296,6 +1301,9 @@
     });
     tbody.querySelectorAll('.js-open-graph').forEach((btn) => {
       btn.addEventListener('click', () => openDeviceGraphs(btn.dataset.mac));
+    });
+    tbody.querySelectorAll('.js-toggle-email-mute').forEach((btn) => {
+      btn.addEventListener('click', () => toggleDeviceEmailMute(btn.dataset.mac, btn.dataset.muted !== '1'));
     });
     tbody.querySelectorAll('.js-edit-note').forEach((btn) => {
       btn.addEventListener('click', () => editDeviceNote(btn.dataset.mac));
@@ -1641,12 +1649,100 @@
     canvas.onmouseleave = () => tooltip.classList.add('hidden');
   }
 
+  // ---------------- Per-Device Email Mute Helpers ----------------
+  function isDeviceEmailMuted(mac) {
+    const norm = String(mac || '').trim().toUpperCase();
+    if (!norm) return false;
+    const list = state.anomalyConfig?.emailMutedMacs || [];
+    return list.some((m) => String(m || '').trim().toUpperCase() === norm);
+  }
+
+  async function toggleDeviceEmailMute(mac, muted) {
+    const norm = String(mac || '').trim().toUpperCase();
+    if (!norm) return;
+    try {
+      const res = await api('/api/anomalies/mute', {
+        method: 'POST',
+        body: JSON.stringify({ mac: norm, muted: !!muted }),
+      });
+      if (res.config) {
+        state.anomalyConfig = res.config;
+      }
+      const dev = state.devices.find((d) => String(d.mac || '').toUpperCase() === norm);
+      const label = dev ? `${dev.name} (${norm})` : norm;
+      toast(
+        muted
+          ? `🔕 Alertes email coupées pour ${label} (détection conservée dans l'onglet Anomalies)`
+          : `🔔 Alertes email réactivées pour ${label}`,
+      );
+      renderDevicesTable();
+      renderAnomaliesTable();
+      renderEmailMutedConfigUi();
+    } catch (err) {
+      toast(`Erreur : ${err.message}`, true);
+    }
+  }
+
+  function renderEmailMutedConfigUi() {
+    const selectEl = $('cfg-anom-mute-select');
+    const chipsEl = $('cfg-anom-email-muted-chips');
+    const inputEl = $('cfg-anom-email-muted');
+    const mutedList = (state.anomalyConfig?.emailMutedMacs || [])
+      .map((m) => String(m || '').trim().toUpperCase())
+      .filter(Boolean);
+
+    if (inputEl) {
+      inputEl.value = mutedList.join(', ');
+    }
+
+    if (selectEl) {
+      const candidates = [...state.devices]
+        .filter((d) => !mutedList.includes(String(d.mac || '').toUpperCase()))
+        .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+      if (!candidates.length) {
+        selectEl.innerHTML = '<option value="">Tous les équipements sont déjà exclus des emails</option>';
+      } else {
+        selectEl.innerHTML = [
+          '<option value="">— Choisir un équipement à exclure des emails —</option>',
+          ...candidates.map(
+            (d) => `<option value="${esc(d.mac)}">${esc(d.name)} (${esc(d.mac)})</option>`,
+          ),
+        ].join('');
+      }
+    }
+
+    if (chipsEl) {
+      if (!mutedList.length) {
+        chipsEl.innerHTML = '<span class="muted-sm">Aucun équipement exclu des alertes email.</span>';
+      } else {
+        chipsEl.innerHTML = mutedList.map((mac) => {
+          const dev = state.devices.find((d) => String(d.mac || '').toUpperCase() === mac);
+          const label = dev ? `${dev.name} (${mac})` : mac;
+          return `
+            <span class="muted-chip">
+              🔕 ${esc(label)}
+              <button type="button" class="muted-chip-remove js-unmute-chip" data-mac="${esc(mac)}" title="Réactiver les alertes email pour ${esc(label)}">✕</button>
+            </span>
+          `;
+        }).join('');
+
+        chipsEl.querySelectorAll('.js-unmute-chip').forEach((btn) => {
+          btn.addEventListener('click', () => toggleDeviceEmailMute(btn.dataset.mac, false));
+        });
+      }
+    }
+  }
+
   // ---------------- Anomalies Table ----------------
   async function loadAnomalies({ silent = false } = {}) {
     try {
       const res = await api('/api/anomalies?limit=200');
       state.anomalies = res.anomalies || [];
+      if (res.config) {
+        state.anomalyConfig = res.config;
+      }
       renderAnomaliesTable();
+      renderDevicesTable();
     } catch (e) {
       if (!silent) {
         toast(`Erreur anomalies : ${e.message}`, true);
@@ -1677,9 +1773,12 @@
       const sevCls = a.severity === 'critical' ? 'pill-red'
         : a.severity === 'warning' ? 'pill-amber'
         : 'pill-cyan';
+      const muted = isDeviceEmailMuted(a.deviceMac);
       const mailBadge = a.emailSent
         ? '<span class="pill pill-green">✉️ Envoyé</span>'
-        : '<span class="pill pill-neutral">—</span>';
+        : muted
+          ? '<span class="pill pill-amber">🔕 Mails coupés</span>'
+          : '<span class="pill pill-neutral">—</span>';
       const metricTags = Object.entries(a.metrics || {})
         .slice(0, 4)
         .map(([k, v]) => `<span class="metric-tag mono">${esc(k)}: ${esc(v)}</span>`)
@@ -1701,6 +1800,9 @@
           <td>
             <div class="btn-group">
               ${!a.acknowledged ? `<button class="btn btn-sm btn-accent js-ack-anom" data-id="${a.id}">✓ Acquitter</button>` : '<span class="muted-sm">Acquittée</span>'}
+              <button class="btn btn-sm ${muted ? 'btn-unknown' : 'btn-ghost'} js-anom-mute" data-mac="${esc(a.deviceMac)}" data-muted="${muted ? '1' : '0'}" title="${muted ? 'Réactiver les emails d\'anomalie pour cet équipement' : 'Couper les emails d\'anomalie pour cet équipement (détection conservée)'}">
+                ${muted ? '🔔 Réactiver mails' : '🔕 Couper mails'}
+              </button>
               <button class="btn btn-sm btn-ghost js-anom-graph" data-mac="${esc(a.deviceMac)}">📈</button>
               <button class="btn btn-sm btn-ghost js-anom-json" data-idx="${idx}">JSON</button>
             </div>
@@ -1725,6 +1827,10 @@
           toast(`Erreur : ${err.message}`, true);
         }
       });
+    });
+
+    tbody.querySelectorAll('.js-anom-mute').forEach((btn) => {
+      btn.addEventListener('click', () => toggleDeviceEmailMute(btn.dataset.mac, btn.dataset.muted !== '1'));
     });
 
     tbody.querySelectorAll('.js-anom-graph').forEach((btn) => {
@@ -1829,6 +1935,7 @@
       $('cfg-smtp-insecure').checked = !!sc.allowInsecure;
 
       const ac = anom.config || {};
+      state.anomalyConfig = ac;
       if ($('cfg-anom-enabled')) {
         $('cfg-anom-enabled').checked = ac.enabled !== false;
         $('cfg-anom-email').checked = ac.emailEnabled !== false;
@@ -1839,6 +1946,7 @@
         $('cfg-anom-flapping').value = ac.flappingMinTransitions ?? 8;
         $('cfg-anom-dormant').value = ac.dormantDays ?? 14;
         $('cfg-anom-excluded').value = Array.isArray(ac.excludedMacs) ? ac.excludedMacs.join(', ') : '';
+        renderEmailMutedConfigUi();
       }
     } catch (e) {
       toast(`Erreur config : ${e.message}`, true);
@@ -1905,13 +2013,24 @@
       }
     });
 
+    if ($('btn-anom-mute-add')) {
+      $('btn-anom-mute-add').addEventListener('click', async () => {
+        const mac = $('cfg-anom-mute-select')?.value;
+        if (!mac) {
+          toast('Sélectionnez d\'abord un équipement dans la liste.', true);
+          return;
+        }
+        await toggleDeviceEmailMute(mac, true);
+      });
+    }
+
     if ($('anomaly-form')) {
       $('anomaly-form').addEventListener('submit', async (e) => {
         e.preventDefault();
         const msg = $('cfg-anom-msg');
         msg.textContent = 'Enregistrement...';
         try {
-          await api('/api/config/anomalies', {
+          const res = await api('/api/config/anomalies', {
             method: 'POST',
             body: JSON.stringify({
               enabled: $('cfg-anom-enabled').checked,
@@ -1923,8 +2042,15 @@
               flappingMinTransitions: Number($('cfg-anom-flapping').value) || 8,
               dormantDays: Number($('cfg-anom-dormant').value) || 14,
               excludedMacs: $('cfg-anom-excluded').value,
+              emailMutedMacs: $('cfg-anom-email-muted') ? $('cfg-anom-email-muted').value : [],
             }),
           });
+          if (res.config) {
+            state.anomalyConfig = res.config;
+            renderEmailMutedConfigUi();
+            renderDevicesTable();
+            renderAnomaliesTable();
+          }
           msg.textContent = '✓ Paramètres de détection enregistrés !';
           msg.className = 'form-msg text-green';
         } catch (err) {
@@ -2140,6 +2266,9 @@
       state.topology = topo.topology;
       state.events = evs.events || [];
       state.anomalies = anoms.anomalies || [];
+      if (anoms.config) {
+        state.anomalyConfig = anoms.config;
+      }
       renderOverview();
       renderTopology();
       renderDevicesTable();

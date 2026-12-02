@@ -441,6 +441,7 @@ class AnomalyConfig {
   final int microCutDebounceSeconds;
   final int dormantDays;
   final List<String> excludedMacs;
+  final List<String> emailMutedMacs;
 
   const AnomalyConfig({
     this.enabled = true,
@@ -455,10 +456,61 @@ class AnomalyConfig {
     this.microCutDebounceSeconds = 20,
     this.dormantDays = 14,
     this.excludedMacs = const [],
+    this.emailMutedMacs = const [],
   });
 
   Set<String> get normalizedExcludedMacs =>
       excludedMacs.map((m) => m.trim().toUpperCase()).where((m) => m.isNotEmpty).toSet();
+
+  Set<String> get normalizedEmailMutedMacs =>
+      emailMutedMacs.map((m) => m.trim().toUpperCase()).where((m) => m.isNotEmpty).toSet();
+
+  AnomalyConfig copyWith({
+    bool? enabled,
+    bool? emailEnabled,
+    int? emailCooldownMinutes,
+    int? learningHours,
+    String? sensitivity,
+    double? minUploadBytesPerSec,
+    double? minDownloadBytesPerSec,
+    int? flappingWindowMinutes,
+    int? flappingMinTransitions,
+    int? microCutDebounceSeconds,
+    int? dormantDays,
+    List<String>? excludedMacs,
+    List<String>? emailMutedMacs,
+  }) =>
+      AnomalyConfig(
+        enabled: enabled ?? this.enabled,
+        emailEnabled: emailEnabled ?? this.emailEnabled,
+        emailCooldownMinutes: emailCooldownMinutes ?? this.emailCooldownMinutes,
+        learningHours: learningHours ?? this.learningHours,
+        sensitivity: sensitivity ?? this.sensitivity,
+        minUploadBytesPerSec: minUploadBytesPerSec ?? this.minUploadBytesPerSec,
+        minDownloadBytesPerSec: minDownloadBytesPerSec ?? this.minDownloadBytesPerSec,
+        flappingWindowMinutes: flappingWindowMinutes ?? this.flappingWindowMinutes,
+        flappingMinTransitions: flappingMinTransitions ?? this.flappingMinTransitions,
+        microCutDebounceSeconds: microCutDebounceSeconds ?? this.microCutDebounceSeconds,
+        dormantDays: dormantDays ?? this.dormantDays,
+        excludedMacs: excludedMacs ?? this.excludedMacs,
+        emailMutedMacs: emailMutedMacs ?? this.emailMutedMacs,
+      );
+
+  static List<String> _parseMacList(dynamic raw) {
+    final result = <String>{};
+    if (raw is List) {
+      for (final item in raw) {
+        final s = item.toString().trim().toUpperCase();
+        if (s.isNotEmpty) result.add(s);
+      }
+    } else if (raw is String) {
+      for (final part in raw.split(RegExp(r'[,;\s\n]+'))) {
+        final s = part.trim().toUpperCase();
+        if (s.isNotEmpty) result.add(s);
+      }
+    }
+    return result.toList();
+  }
 
   Map<String, dynamic> toJson() => {
         'enabled': enabled,
@@ -473,24 +525,12 @@ class AnomalyConfig {
         'microCutDebounceSeconds': microCutDebounceSeconds,
         'dormantDays': dormantDays,
         'excludedMacs': excludedMacs,
+        'emailMutedMacs': emailMutedMacs,
       };
 
   factory AnomalyConfig.fromJson(Map<String, dynamic> json) {
     final sens = json['sensitivity']?.toString().toLowerCase();
     final validSens = (sens == 'low' || sens == 'medium' || sens == 'high') ? sens! : 'medium';
-    final rawExcluded = json['excludedMacs'];
-    final excluded = <String>[];
-    if (rawExcluded is List) {
-      for (final item in rawExcluded) {
-        final s = item.toString().trim().toUpperCase();
-        if (s.isNotEmpty) excluded.add(s);
-      }
-    } else if (rawExcluded is String) {
-      for (final part in rawExcluded.split(RegExp(r'[,;\s\n]+'))) {
-        final s = part.trim().toUpperCase();
-        if (s.isNotEmpty) excluded.add(s);
-      }
-    }
     return AnomalyConfig(
       enabled: json['enabled'] != false,
       emailEnabled: json['emailEnabled'] != false,
@@ -511,7 +551,8 @@ class AnomalyConfig {
       microCutDebounceSeconds:
           ((json['microCutDebounceSeconds'] as num?)?.toInt() ?? 20).clamp(0, 300),
       dormantDays: ((json['dormantDays'] as num?)?.toInt() ?? 14).clamp(1, 365),
-      excludedMacs: excluded,
+      excludedMacs: _parseMacList(json['excludedMacs']),
+      emailMutedMacs: _parseMacList(json['emailMutedMacs']),
     );
   }
 }

@@ -1586,5 +1586,101 @@ void main() {
       expect(remaining.any((e) => e.summary == 'Old stats'), isFalse);
       expect(remaining.any((e) => e.summary == 'Recent stats'), isTrue);
     });
+
+    test('muting a device from email alerts suppresses SMTP while keeping anomalies recorded in UI',
+        () async {
+      final ctx = await createConfiguredService(
+        anomalyConfig: const AnomalyConfig(
+          emailCooldownMinutes: 120,
+          microCutDebounceSeconds: 20,
+          flappingWindowMinutes: 30,
+          flappingMinTransitions: 6,
+        ),
+      );
+      addTearDown(ctx.service.dispose);
+      final svc = ctx.service;
+
+      const ringMac = '54:E0:19:F3:10:8A';
+      const t0 = 1796300000000;
+      svc.db.upsertDevice(
+        ServerDevice(
+          mac: ringMac,
+          name: 'Ring-f3108a',
+          vendor: 'Ring',
+          deviceType: 'Camera',
+          ipAddress: '192.168.1.18',
+          active: true,
+          linkType: 'wifi24',
+          interfaceName: 'Wi-Fi 2.4 GHz',
+          trust: DeviceTrust.known,
+          firstSeenMs: t0 - 86400000 * 10,
+          lastSeenMs: t0 - 60000,
+          lastChangedMs: t0 - 60000,
+        ),
+        nowMs: t0 - 60000,
+      );
+
+      // Mute email alerts for Ring-f3108a (persisted in SQLite)
+      final mutedRes = svc.setDeviceEmailMuted(ringMac, true);
+      expect(mutedRes['muted'], isTrue);
+      expect(
+        svc.db.loadAnomalyConfig().normalizedEmailMutedMacs,
+        contains(ringMac),
+      );
+
+      // Trigger genuine flapping (> 6 transitions with 45s duration each)
+      var cursor = t0;
+      for (int i = 0; i < 4; i++) {
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '0'}},
+          },
+        }, nowMsOverride: cursor);
+        cursor += 45000;
+        await svc.processLiveboxEvent({
+          'data': {
+            'handler': 'Devices.Device.$ringMac',
+            'object': {'reason': 'changed', 'attributes': {'Active': '1'}},
+          },
+        }, nowMsOverride: cursor);
+        cursor += 45000;
+      }
+
+      // Anomaly IS recorded and visible in dashboard, but 0 emails sent!
+      final detected = svc.db.listAnomalies(mac: ringMac);
+      expect(detected, isNotEmpty);
+      expect(detected.first.type, equals(AnomalyType.connectionFlapping));
+      expect(detected.first.emailSent, isFalse);
+      expect(ctx.sentEmails, isEmpty);
+
+      // Unmute Ring-f3108a and trigger another anomaly (packet errors) -> email resumes!
+      final unmutedRes = svc.setDeviceEmailMuted(ringMac, false);
+      expect(unmutedRes['muted'], isFalse);
+      expect(
+        svc.db.loadAnomalyConfig().normalizedEmailMutedMacs,
+        isNot(contains(ringMac)),
+      );
+
+      await svc.processLiveboxEvent({
+        'data': {
+          'handler': 'Devices.Device.$ringMac',
+          'object': {
+            'reason': 'Statistics',
+            'attributes': {
+              ringMac: {
+                'RxBytes': 2000000,
+                'TxBytes': 1000000,
+                'DeltaRxErrors': 80,
+                'DeltaTxErrors': 10,
+              },
+            },
+          },
+        },
+      }, nowMsOverride: cursor + 60000);
+
+      expect(ctx.sentEmails.length, equals(1));
+      expect(ctx.sentEmails.first.subject, contains('Ring-f3108a'));
+    });
   });
 }

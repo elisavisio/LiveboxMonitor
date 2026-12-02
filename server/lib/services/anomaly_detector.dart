@@ -96,8 +96,12 @@ class AnomalyDetector {
     return true;
   }
 
+  bool isEmailMuted(String mac) =>
+      _config.normalizedEmailMutedMacs.contains(mac.trim().toUpperCase());
+
   /// Returns true if an email may be sent for `(mac, type)` at [nowMs] given
-  /// the configured [AnomalyConfig.emailCooldownMinutes] (default 120 min = 2h).
+  /// the per-device email mute list and [AnomalyConfig.emailCooldownMinutes]
+  /// (default 120 min = 2h).
   bool canSendEmail(
     MonitorDatabase db,
     String mac,
@@ -105,6 +109,7 @@ class AnomalyDetector {
     int? nowMs,
   }) {
     if (!_config.enabled || !_config.emailEnabled) return false;
+    if (isEmailMuted(mac)) return false;
     final ts = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     final cooldownMs = _config.emailCooldownMinutes * 60 * 1000;
     final key = _pairKey(mac, type);
